@@ -12,9 +12,13 @@ Two layers of verification:
    at the end. Before 2026-09-07 the ECI assertion ran first and aborted the
    test, so PCI never reached its own check and had no provenance-independent
    proof at all. Measured on TradeWeave 2024 (226 countries x 4762 HS92
-   products) both sides now reproduce `np.linalg.eig` to an exact ranking
-   (Spearman 1.000000000000). See `crates/hidalgo-core/src/eig.rs` for why the
+   products) both sides reproduced `np.linalg.eig` to an exact ranking
+   (Spearman 1.000000000000) on 2026-09-07; a 2026-12-25 re-run on another
+   copy of the parquet tree measured ECI 1.000000000000, PCI 0.999999993749.
+   See `crates/hidalgo-core/src/eig.rs` for why the
    solver's stopping rule is an eigenvalue residual and not a step size.
+   The NumPy PCI is oriented by duality with ECI, matching hidalgo's
+   joint sign convention.
 
 2. DEPLOYED PARITY: hidalgo must reproduce the published `eci_rankings` /
    `pci_rankings` ordering. IMPORTANT provenance note: `pci_rankings.parquet` is
@@ -164,7 +168,8 @@ def test_algorithm_matches_numpy_eig(data_dir):
     mt_p = (Bk / kpp[None, :]).T @ (Bk / kck[:, None])
     w2, v2 = np.linalg.eig(mt_p)
     np_pci = v2[:, np.argsort(w2.real)[::-1][1]].real
-    if np.corrcoef(np_pci, kpp)[0, 1] > 0:
+    # PCI follows ECI by duality: positively collinear with mean exporter ECI.
+    if np.corrcoef(np_pci, (Bk.T @ np_eci) / kpp)[0, 1] < 0:
         np_pci = -np_pci
     pci = dict(zip([products[j] for j in out["kept_products"]], out["pci"]))
     hid_pci = np.array([pci[products[j]] for j in np.where(keepp)[0]])

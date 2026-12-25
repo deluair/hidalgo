@@ -44,3 +44,14 @@ def test_rca_matches_hand_calc():
     r = hidalgo.rca(ex)
     assert abs(r[0, 0] - 2.0) < 1e-12
     assert abs(r[0, 1]) < 1e-12
+
+
+def test_bool_int_and_list_inputs_are_coerced_to_float64():
+    m = np.tri(6, 6, k=1, dtype=np.float64)
+    ref = hidalgo.bundle_from_m(m)
+    for x in (m >= 1.0, m.astype(np.int64), m.tolist()):
+        out = hidalgo.bundle_from_m(x)
+        assert np.array_equal(out["eci"], ref["eci"])
+        assert np.array_equal(out["pci"], ref["pci"])
+    ex_int = np.array([[10, 0], [0, 10]])
+    assert np.array_equal(hidalgo.rca(ex_int), hidalgo.rca(ex_int.astype(np.float64)))

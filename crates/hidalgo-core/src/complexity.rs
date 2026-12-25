@@ -58,6 +58,64 @@ fn corr(a: &[f64], b: &[f64]) -> f64 {
     }
 }
 
+/// Correlations with `|r|` at or below this are treated as an exact tie
+/// (roundoff on a degree vector or projection that is constant or orthogonal).
+const SIGN_TIE_TOL: f64 = 1e-12;
+
+fn negate(v: &mut [f64]) {
+    for x in v.iter_mut() {
+        *x = -*x;
+    }
+}
+
+/// Fix the joint sign of (ECI, PCI).
+///
+/// The eigenvector sign is arbitrary, but ECI and PCI are not independent:
+/// they are dual singular vectors of `X = D_c^-1/2 M D_p^-1/2`, so the exact
+/// identity `PCI_raw ∝ D_p^-1 M^T ECI_raw` holds (and, after z-scoring,
+/// `corr(PCI, D_p^-1 M^T ECI) = +1`): a product's complexity is the mean ECI of
+/// its exporters, and a country's ECI is proportional to the mean PCI of its
+/// exports. Orienting each side separately by its own degree correlation can
+/// violate that identity, so exactly one anchor is chosen and the other side
+/// follows by duality:
+///
+/// 1. Atlas anchor: ECI correlates positively with diversity; PCI then takes
+///    the sign of `corr(PCI, mean exporter ECI)`.
+/// 2. If diversity is constant (corr is 0): PCI correlates negatively with
+///    ubiquity; ECI then takes the sign of `corr(ECI, mean product PCI)`.
+/// 3. If both degree vectors are constant (a biregular graph), degrees carry
+///    no orientation; the solver's deterministic ECI sign is kept and PCI is
+///    aligned to it by duality.
+fn orient_signs(eci: &mut [f64], pci: &mut [f64], mkp: &Matrix, kc: &[f64], kp: &[f64]) {
+    let avg_exporter_eci = |eci: &[f64]| -> Vec<f64> {
+        mkp.matvec_transpose(eci).iter().zip(kp).map(|(&s, &d)| s / d).collect()
+    };
+    let avg_product_pci = |pci: &[f64]| -> Vec<f64> {
+        mkp.matvec(pci).iter().zip(kc).map(|(&s, &d)| s / d).collect()
+    };
+
+    let eci_div = corr(eci, kc);
+    let pci_ubiq = corr(pci, kp);
+    if eci_div.abs() > SIGN_TIE_TOL {
+        if eci_div < 0.0 {
+            negate(eci);
+        }
+        let dual = corr(pci, &avg_exporter_eci(eci));
+        if dual < -SIGN_TIE_TOL || (dual.abs() <= SIGN_TIE_TOL && pci_ubiq > 0.0) {
+            negate(pci);
+        }
+    } else if pci_ubiq.abs() > SIGN_TIE_TOL {
+        if pci_ubiq > 0.0 {
+            negate(pci);
+        }
+        if corr(eci, &avg_product_pci(pci)) < -SIGN_TIE_TOL {
+            negate(eci);
+        }
+    } else if corr(pci, &avg_exporter_eci(eci)) < -SIGN_TIE_TOL {
+        negate(pci);
+    }
+}
+
 /// Compute ECI and PCI from a finite, non-negative specialization matrix M.
 ///
 /// Returns `None` if `m` contains negative or non-finite values, if fewer than
@@ -145,47 +203,7 @@ pub fn eci_pci(m: &Matrix, max_iters: usize, tol: f64) -> Option<ComplexityResul
     );
     let mut pci = zscore(&pci_eig.raw)?;
 
-    // ---- Atlas sign conventions with mutual-consistency tie-breakers ----
-    // Primary: ECI correlates positively with diversity, PCI negatively with ubiquity.
-    // Tie-breakers (only when a degree vector is constant, so correlation is 0):
-    // orient the tied side positively with its bipartite average on the other side.
-    let eci_div_corr = corr(&eci, &kc_k);
-    if eci_div_corr < 0.0 {
-        for x in eci.iter_mut() {
-            *x = -*x;
-        }
-    }
-    let pci_ubiq_corr = corr(&pci, &kp_pos);
-    if pci_ubiq_corr > 0.0 {
-        for x in pci.iter_mut() {
-            *x = -*x;
-        }
-    } else if pci_ubiq_corr == 0.0 {
-        let avg_exporter_eci: Vec<f64> = mkp
-            .matvec_transpose(&eci)
-            .iter()
-            .zip(&kp_pos)
-            .map(|(&s, &d)| s / d)
-            .collect();
-        if corr(&pci, &avg_exporter_eci) < 0.0 {
-            for x in pci.iter_mut() {
-                *x = -*x;
-            }
-        }
-    }
-    if eci_div_corr == 0.0 && pci_ubiq_corr != 0.0 {
-        let avg_product_pci: Vec<f64> = mkp
-            .matvec(&pci)
-            .iter()
-            .zip(&kc_k)
-            .map(|(&s, &d)| s / d)
-            .collect();
-        if corr(&eci, &avg_product_pci) < 0.0 {
-            for x in eci.iter_mut() {
-                *x = -*x;
-            }
-        }
-    }
+    orient_signs(&mut eci, &mut pci, &mkp, &kc_k, &kp_pos);
 
     Some(ComplexityResult {
         eci,
@@ -382,6 +400,80 @@ mod tests {
         assert!(res.pci[0] < 0.0 && res.pci[1] < 0.0);
         assert!(res.eci[5] > 0.0);
         assert!(res.eci[0] < 0.0 && res.eci[1] < 0.0 && res.eci[2] < 0.0);
+    }
+
+    fn avg_exporter_eci(m: &Matrix, res: &ComplexityResult) -> Vec<f64> {
+        let mut mk = Matrix::zeros(res.kept_countries.len(), res.kept_products.len());
+        for (ni, &oi) in res.kept_countries.iter().enumerate() {
+            for (nj, &oj) in res.kept_products.iter().enumerate() {
+                mk.set(ni, nj, m.get(oi, oj));
+            }
+        }
+        let kp: Vec<f64> = res.kept_products.iter().map(|&j| res.ubiquity[j]).collect();
+        mk.matvec_transpose(&res.eci).iter().zip(&kp).map(|(&s, &k)| s / k).collect()
+    }
+
+    #[test]
+    fn pci_sign_follows_eci_by_duality_when_degree_rules_disagree() {
+        // Regression: ECI and PCI used to be oriented independently (ECI by
+        // diversity, PCI by -ubiquity). On this weakly nested matrix the two
+        // rules disagree, and the old code returned PCI exactly anti-collinear
+        // with the mean ECI of each product's exporters (corr = -1), breaking
+        // the ECI/PCI duality. ECI keeps the Atlas anchor; PCI follows it.
+        let m = Matrix::from_row_major(
+            8,
+            5,
+            vec![
+                0., 0., 1., 0., 1.,
+                0., 0., 1., 1., 0.,
+                1., 0., 0., 0., 0.,
+                1., 1., 1., 1., 1.,
+                0., 0., 1., 1., 0.,
+                1., 0., 0., 0., 0.,
+                0., 0., 1., 0., 1.,
+                0., 1., 1., 0., 0.,
+            ],
+        );
+        let res = eci_pci(&m, 20_000, 1e-13).expect("defined");
+        assert!(res.eci_converged && res.pci_converged);
+        assert!(corr(&res.eci, &res.diversity) > 0.0, "Atlas anchor: ECI tracks diversity");
+        assert_abs_diff_eq!(corr(&res.pci, &avg_exporter_eci(&m, &res)), 1.0, epsilon = 1e-12);
+        // The independent ubiquity rule would have flipped PCI here.
+        let kp: Vec<f64> = res.kept_products.iter().map(|&j| res.ubiquity[j]).collect();
+        assert!(corr(&res.pci, &kp) > 0.0);
+    }
+
+    #[test]
+    fn eci_pci_duality_and_diversity_sign_hold_on_pseudo_random_matrices() {
+        // Property: for every defined, converged input, corr(ECI, diversity) >= 0
+        // and corr(PCI, D_p^-1 M^T ECI) == +1 (exact singular-vector duality).
+        let mut state: u64 = 0x2026_1225;
+        let mut next = || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut checked = 0;
+        for _ in 0..400 {
+            let c = 4 + (next() * 6.0) as usize;
+            let p = 4 + (next() * 6.0) as usize;
+            let fill = 0.2 + 0.5 * next();
+            let data: Vec<f64> = (0..c * p).map(|_| if next() < fill { 1.0 } else { 0.0 }).collect();
+            let m = Matrix::from_row_major(c, p, data);
+            let Some(res) = eci_pci(&m, 5_000, 1e-11) else { continue };
+            if !(res.eci_converged && res.pci_converged) {
+                continue;
+            }
+            // Skip near-degenerate lambda2 where the dual direction is not unique.
+            let dual = avg_exporter_eci(&m, &res);
+            let r = corr(&res.pci, &dual);
+            if r.abs() < 1.0 - 1e-6 {
+                continue;
+            }
+            assert!(r > 0.0, "PCI anti-collinear with its ECI dual: {m:?}");
+            assert!(corr(&res.eci, &res.diversity) >= -SIGN_TIE_TOL, "ECI opposes diversity: {m:?}");
+            checked += 1;
+        }
+        assert!(checked > 200, "too few checked cases: {checked}");
     }
 
     #[test]

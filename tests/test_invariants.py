@@ -5,6 +5,12 @@ import numpy as np
 import pytest
 
 
+def _corr(a: np.ndarray, b: np.ndarray) -> float:
+    if np.std(a) == 0 or np.std(b) == 0:
+        return 0.0
+    return float(np.corrcoef(a, b)[0, 1])
+
+
 def _numpy_reference(m: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, np.ndarray, np.ndarray]:
     """Dense NumPy reference for ECI, PCI, lambda2, proximity, and density."""
     kc = m.sum(axis=1)
@@ -25,25 +31,29 @@ def _numpy_reference(m: np.ndarray) -> tuple[np.ndarray, np.ndarray, float, np.n
     lambda2 = float(wc[idx_c[1]])
     raw_eci = vc[:, idx_c[1]] * inv_sqrt_c
     eci = (raw_eci - raw_eci.mean()) / raw_eci.std()
-    c_div = np.corrcoef(eci, kck)[0, 1] if np.std(kck) > 0 else 0.0
-    if c_div < 0:
-        eci = -eci
 
     wp, vp = np.linalg.eigh(x.T @ x)
     idx_p = np.argsort(wp)[::-1]
     raw_pci = vp[:, idx_p[1]] * inv_sqrt_p
     pci = (raw_pci - raw_pci.mean()) / raw_pci.std()
-    p_ubiq = np.corrcoef(pci, kpp)[0, 1] if np.std(kpp) > 0 else 0.0
-    if p_ubiq > 0:
-        pci = -pci
-    elif p_ubiq == 0.0:
-        avg_exp_eci = (mk.T @ eci) / kpp
-        if np.corrcoef(pci, avg_exp_eci)[0, 1] < 0:
-            pci = -pci
-    if c_div == 0.0 and p_ubiq != 0.0:
-        avg_prod_pci = (mk @ pci) / kck
-        if np.corrcoef(eci, avg_prod_pci)[0, 1] < 0:
+
+    # Joint orientation: one anchor, the other side follows by ECI/PCI duality.
+    tie = 1e-12
+    c_div = _corr(eci, kck)
+    p_ubiq = _corr(pci, kpp)
+    if abs(c_div) > tie:
+        if c_div < 0:
             eci = -eci
+        dual = _corr(pci, (mk.T @ eci) / kpp)
+        if dual < -tie or (abs(dual) <= tie and p_ubiq > 0):
+            pci = -pci
+    elif abs(p_ubiq) > tie:
+        if p_ubiq > 0:
+            pci = -pci
+        if _corr(eci, (mk @ pci) / kck) < -tie:
+            eci = -eci
+    elif _corr(pci, (mk.T @ eci) / kpp) < -tie:
+        pci = -pci
 
     co = m.T @ m
     denom = np.maximum.outer(kp, kp)
@@ -115,6 +125,36 @@ def test_numpy_eigh_parity_across_random_and_structured_matrices():
         assert np.allclose(out["pci"], ref_pci, atol=1e-9), f"case {idx}: PCI mismatch"
         assert np.allclose(out["proximity"], ref_phi, atol=1e-12), f"case {idx}: proximity mismatch"
         assert np.allclose(out["density"], ref_dens, atol=1e-12), f"case {idx}: density mismatch"
+
+
+def test_eci_pci_sign_duality_on_random_matrices():
+    """ECI tracks diversity and PCI is the (positively collinear) mean ECI of
+    its exporters, even where PCI then correlates positively with ubiquity."""
+    rng = np.random.default_rng(20261225)
+    checked = 0
+    conflicts = 0
+    for _ in range(300):
+        c, p = rng.integers(4, 10, size=2)
+        m = (rng.random((c, p)) < rng.uniform(0.2, 0.7)).astype(np.float64)
+        try:
+            out = hidalgo.bundle_from_m(m, max_iters=5_000, tol=1e-11)
+        except ValueError:
+            continue
+        if not (out["eci_converged"] and out["pci_converged"]):
+            continue
+        mk = m[out["kept_countries"]][:, out["kept_products"]]
+        kp = mk.sum(axis=0)
+        r = _corr(out["pci"], (mk.T @ out["eci"]) / kp)
+        if abs(r) < 1.0 - 1e-6:
+            continue  # near-degenerate lambda2: dual direction not unique
+        assert r > 0.0, f"PCI anti-collinear with its ECI dual:\n{m}"
+        assert _corr(out["eci"], out["diversity"]) >= -1e-12
+        conflicts += _corr(out["pci"], kp) > 0
+        checked += 1
+    assert checked > 150
+    # The sample must contain cases where the independent ubiquity rule would
+    # have flipped PCI, otherwise this test does not exercise the fix.
+    assert conflicts > 0
 
 
 def test_rca_scale_invariance_and_weighted_identities():
