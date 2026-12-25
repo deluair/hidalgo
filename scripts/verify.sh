@@ -6,6 +6,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Ensure user-local Rust/uv toolchains are reachable in non-login shells.
+[ -d "$HOME/.cargo/bin" ] && PATH="$HOME/.cargo/bin:$PATH"
+[ -d "$HOME/.local/bin" ] && PATH="$HOME/.local/bin:$PATH"
+export PATH
+
 echo "==> [1/4] Repository hygiene & workflow cost guard"
 if git ls-files --cached --others --exclude-standard | grep -q '^\.github/workflows/'; then
   if grep -rnE '^\s*(push|pull_request|schedule|merge_group):' .github/workflows/ 2>/dev/null; then

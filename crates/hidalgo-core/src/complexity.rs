@@ -23,22 +23,57 @@ pub struct ComplexityResult {
 }
 
 /// Population standardization (ddof=0), matching NumPy `.std()`.
+///
+/// Explicitly rejects constant vectors before computing deviations (avoiding
+/// IEEE-754 `mean != v[0]` roundoff producing fake unit z-scores on `[0.1; 3]`),
+/// and rescales deviations if raw squared variance overflows or underflows.
 fn zscore(v: &[f64]) -> Option<Vec<f64>> {
     if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
         return None;
     }
-    let n = v.len() as f64;
-    let mean = v.iter().sum::<f64>() / n;
-    let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
-    let sd = var.sqrt();
-    if !sd.is_finite() || sd == 0.0 {
+    if v.iter().all(|&x| x == v[0]) {
         return None;
     }
-    Some(v.iter().map(|x| (x - mean) / sd).collect())
+    let n = v.len() as f64;
+    let mean = v.iter().sum::<f64>() / n;
+    if !mean.is_finite() {
+        let mean_safe: f64 = v.iter().map(|&x| x / n).sum();
+        let max_dev = v.iter().map(|&x| (x - mean_safe).abs()).fold(0.0f64, f64::max);
+        if !max_dev.is_finite() || max_dev == 0.0 {
+            return None;
+        }
+        let sd_scaled =
+            (v.iter().map(|&x| ((x - mean_safe) / max_dev).powi(2)).sum::<f64>() / n).sqrt();
+        if !sd_scaled.is_finite() || sd_scaled == 0.0 {
+            return None;
+        }
+        return Some(v.iter().map(|&x| ((x - mean_safe) / max_dev) / sd_scaled).collect());
+    }
+    let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
+    let sd = var.sqrt();
+    if sd.is_finite() && sd > 0.0 {
+        return Some(v.iter().map(|x| (x - mean) / sd).collect());
+    }
+    // Overflow/underflow fallback on non-constant finite vectors (e.g. ~1e-200 or ~1e200)
+    let max_dev = v.iter().map(|&x| (x - mean).abs()).fold(0.0f64, f64::max);
+    if !max_dev.is_finite() || max_dev == 0.0 {
+        return None;
+    }
+    let sd_scaled = (v.iter().map(|&x| ((x - mean) / max_dev).powi(2)).sum::<f64>() / n).sqrt();
+    if !sd_scaled.is_finite() || sd_scaled == 0.0 {
+        return None;
+    }
+    Some(v.iter().map(|&x| ((x - mean) / max_dev) / sd_scaled).collect())
 }
 
 fn corr(a: &[f64], b: &[f64]) -> f64 {
     if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
+    if !a.iter().all(|x| x.is_finite()) || !b.iter().all(|x| x.is_finite()) {
+        return 0.0;
+    }
+    if a.iter().all(|&x| x == a[0]) || b.iter().all(|&x| x == b[0]) {
         return 0.0;
     }
     let n = a.len() as f64;
@@ -51,10 +86,26 @@ fn corr(a: &[f64], b: &[f64]) -> f64 {
         va += da * da;
         vb += db * db;
     }
-    if !va.is_finite() || !vb.is_finite() || va == 0.0 || vb == 0.0 {
+    if va.is_finite() && vb.is_finite() && va > 0.0 && vb > 0.0 {
+        return cov / (va.sqrt() * vb.sqrt());
+    }
+    // Overflow/underflow fallback for extreme-magnitude vectors
+    let sa = a.iter().map(|&x| (x - ma).abs()).fold(0.0f64, f64::max);
+    let sb = b.iter().map(|&x| (x - mb).abs()).fold(0.0f64, f64::max);
+    if !sa.is_finite() || !sb.is_finite() || sa == 0.0 || sb == 0.0 {
+        return 0.0;
+    }
+    let (mut cov_s, mut va_s, mut vb_s) = (0.0, 0.0, 0.0);
+    for (&ai, &bi) in a.iter().zip(b) {
+        let (da, db) = ((ai - ma) / sa, (bi - mb) / sb);
+        cov_s += da * db;
+        va_s += da * da;
+        vb_s += db * db;
+    }
+    if !va_s.is_finite() || !vb_s.is_finite() || va_s == 0.0 || vb_s == 0.0 {
         0.0
     } else {
-        cov / (va.sqrt() * vb.sqrt())
+        cov_s / (va_s.sqrt() * vb_s.sqrt())
     }
 }
 
@@ -137,6 +188,9 @@ pub fn eci_pci(m: &Matrix, max_iters: usize, tol: f64) -> Option<ComplexityResul
         for (acc, &val) in kp.iter_mut().zip(m.row(i)) {
             *acc += val;
         }
+    }
+    if !kc.iter().all(|v| v.is_finite()) || !kp.iter().all(|v| v.is_finite()) {
+        return None;
     }
 
     let kept_countries: Vec<usize> = (0..c).filter(|&i| kc[i] > 0.0).collect();
@@ -529,5 +583,112 @@ mod tests {
         let mut nan = vec![1.0; 16];
         nan[3] = f64::NAN;
         assert!(eci_pci(&Matrix::from_row_major(4, 4, nan), 1000, 1e-12).is_none());
+    }
+
+    #[test]
+    fn zscore_and_corr_reject_constant_vectors_and_handle_extreme_scales() {
+        // Regression: naive mean = sum/n != v[0] for [0.1; 3], [0.1; 7], [1/7; 7]
+        // previously produced fake +-1.0 z-scores and nonzero roundoff correlation.
+        for constant in [vec![0.1; 3], vec![0.1; 7], vec![1.0 / 7.0; 7], vec![0.3; 5]] {
+            assert!(zscore(&constant).is_none(), "constant vector must not z-score: {constant:?}");
+            let probe: Vec<f64> = (0..constant.len()).map(|i| (i as f64) * 0.37 + 0.1).collect();
+            assert_eq!(corr(&probe, &constant), 0.0);
+            assert_eq!(corr(&constant, &probe), 0.0);
+        }
+
+        // Extreme-magnitude non-constant vectors whose raw variance underflows/overflows
+        let expected_sd = (2.0f64 / 3.0).sqrt();
+        for scale in [1e-200, 1e200] {
+            let v = vec![1.0 * scale, 2.0 * scale, 3.0 * scale];
+            let z = zscore(&v).expect("non-constant extreme scale should z-score");
+            assert_abs_diff_eq!(z[0], -1.0 / expected_sd, epsilon = 1e-12);
+            assert_abs_diff_eq!(z[1], 0.0, epsilon = 1e-12);
+            assert_abs_diff_eq!(z[2], 1.0 / expected_sd, epsilon = 1e-12);
+            assert_abs_diff_eq!(corr(&v, &[1.0, 2.0, 3.0]), 1.0, epsilon = 1e-12);
+        }
+
+        // Constant non-integer row sums (kc = [0.1; 6]): must fall back to -ubiquity anchor
+        let m = Matrix::from_row_major(
+            6,
+            4,
+            vec![
+                0.05, 0.05, 0.0, 0.0,
+                0.05, 0.05, 0.0, 0.0,
+                0.05, 0.05, 0.0, 0.0,
+                0.05, 0.0, 0.05, 0.0,
+                0.0, 0.05, 0.0, 0.05,
+                0.0, 0.0, 0.05, 0.05,
+            ],
+        );
+        let res = eci_pci(&m, 20_000, 1e-13).expect("defined");
+        assert!(res.eci_converged && res.pci_converged);
+        assert!(res.pci[2] > 0.0 && res.pci[3] > 0.0);
+        assert!(res.pci[0] < 0.0 && res.pci[1] < 0.0);
+        assert!(res.eci[5] > 0.0);
+    }
+
+    #[test]
+    fn transpose_duality_biregular_multiplicity_and_nearly_rank_one() {
+        // Transpose symmetry on a nested 6x9 rectangular matrix
+        let (c, p) = (6, 9);
+        let mut data = vec![0.0; c * p];
+        for i in 0..c {
+            for j in 0..=(i + 2).min(p - 1) {
+                data[i * p + j] = 1.0;
+            }
+        }
+        let m = Matrix::from_row_major(c, p, data);
+        let mut mt_data = vec![0.0; p * c];
+        for i in 0..c {
+            for j in 0..p {
+                mt_data[j * c + i] = m.get(i, j);
+            }
+        }
+        let mt = Matrix::from_row_major(p, c, mt_data);
+        let r1 = eci_pci(&m, 20_000, 1e-13).expect("m");
+        let r2 = eci_pci(&mt, 20_000, 1e-13).expect("mt");
+        assert_abs_diff_eq!(r1.eci_eigenvalue, r2.eci_eigenvalue, epsilon = 1e-12);
+        for (a, b) in r2.eci.iter().zip(&r1.pci) {
+            assert_abs_diff_eq!(*a, -*b, epsilon = 1e-11);
+        }
+        for (a, b) in r2.pci.iter().zip(&r1.eci) {
+            assert_abs_diff_eq!(*a, -*b, epsilon = 1e-11);
+        }
+
+        // Biregular J_5 - I_5: repeated lambda2 = 1/16, negative singular value -1/4 on 1^perp
+        let n = 5;
+        let mut j_minus_i = vec![1.0; n * n];
+        for i in 0..n {
+            j_minus_i[i * n + i] = 0.0;
+        }
+        let m_reg = Matrix::from_row_major(n, n, j_minus_i);
+        let res_reg = eci_pci(&m_reg, 20_000, 1e-13).expect("biregular defined");
+        assert!(res_reg.eci_converged && res_reg.pci_converged);
+        assert_abs_diff_eq!(res_reg.eci_eigenvalue, 1.0 / 16.0, epsilon = 1e-13);
+        assert_abs_diff_eq!(res_reg.pci_eigenvalue, 1.0 / 16.0, epsilon = 1e-13);
+        assert_abs_diff_eq!(corr(&res_reg.pci, &avg_exporter_eci(&m_reg, &res_reg)), 1.0, epsilon = 1e-12);
+
+        // Nearly rank-1: all ones except single 0 -> exact lambda2 = 1 / n^2
+        let mut near_r1 = vec![1.0; 100];
+        near_r1[0] = 0.0;
+        let res_nr1 = eci_pci(&Matrix::from_row_major(10, 10, near_r1), 20_000, 1e-13).expect("defined");
+        assert!(res_nr1.eci_converged && res_nr1.pci_converged);
+        assert_abs_diff_eq!(res_nr1.eci_eigenvalue, 0.01, epsilon = 1e-13);
+        assert_abs_diff_eq!(res_nr1.pci_eigenvalue, 0.01, epsilon = 1e-13);
+    }
+
+    #[test]
+    fn overflowing_degree_sums_return_none() {
+        let m = Matrix::from_row_major(
+            4,
+            4,
+            vec![
+                1e308, 1e308, 0.0, 0.0,
+                1e308, 0.0, 1e308, 0.0,
+                0.0, 1e308, 1e308, 0.0,
+                0.0, 0.0, 1e308, 1e308,
+            ],
+        );
+        assert!(eci_pci(&m, 1000, 1e-12).is_none());
     }
 }

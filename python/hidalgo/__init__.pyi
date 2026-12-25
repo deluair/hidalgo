@@ -1,4 +1,4 @@
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import numpy as np
 import numpy.typing as npt
@@ -24,17 +24,17 @@ def rca(exports: npt.ArrayLike) -> npt.NDArray[np.float64]: ...
 def bundle_from_exports(
     exports: npt.ArrayLike,
     threshold: float = 1.0,
-    max_iters: int = 100000,
+    max_iters: int | np.integer[Any] = 100000,
     tol: float = 1e-12,
 ) -> BundleResult: ...
 def bundle_from_rca(
     rca: npt.ArrayLike,
     threshold: float = 1.0,
-    max_iters: int = 100000,
+    max_iters: int | np.integer[Any] = 100000,
     tol: float = 1e-12,
 ) -> BundleResult: ...
 def bundle_from_m(
     m: npt.ArrayLike,
-    max_iters: int = 100000,
+    max_iters: int | np.integer[Any] = 100000,
     tol: float = 1e-12,
 ) -> BundleResult: ...

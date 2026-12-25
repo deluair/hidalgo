@@ -25,16 +25,19 @@ impl Matrix {
 
     #[inline]
     pub fn get(&self, i: usize, j: usize) -> f64 {
+        debug_assert!(i < self.rows && j < self.cols, "Matrix::get index ({i}, {j}) out of bounds for {}x{}", self.rows, self.cols);
         self.data[i * self.cols + j]
     }
 
     #[inline]
     pub fn set(&mut self, i: usize, j: usize, v: f64) {
+        debug_assert!(i < self.rows && j < self.cols, "Matrix::set index ({i}, {j}) out of bounds for {}x{}", self.rows, self.cols);
         self.data[i * self.cols + j] = v;
     }
 
     #[inline]
     pub fn row(&self, i: usize) -> &[f64] {
+        debug_assert!(i < self.rows, "Matrix::row index {i} out of bounds for {} rows", self.rows);
         &self.data[i * self.cols..(i + 1) * self.cols]
     }
 

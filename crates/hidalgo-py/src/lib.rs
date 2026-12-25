@@ -57,29 +57,29 @@ fn validate_tol(tol: f64) -> PyResult<()> {
     }
 }
 
-fn mat_to_py<'py>(py: Python<'py>, m: &Matrix) -> Bound<'py, PyArray2<f64>> {
-    Array2::from_shape_vec((m.rows, m.cols), m.data.clone())
+fn mat_to_py<'py>(py: Python<'py>, m: Matrix) -> Bound<'py, PyArray2<f64>> {
+    Array2::from_shape_vec((m.rows, m.cols), m.data)
         .unwrap()
         .into_pyarray(py)
 }
 
-fn bundle_to_dict<'py>(py: Python<'py>, b: &Bundle) -> PyResult<Bound<'py, PyDict>> {
-    let cx = &b.complexity;
+fn bundle_to_dict<'py>(py: Python<'py>, b: Bundle) -> PyResult<Bound<'py, PyDict>> {
+    let cx = b.complexity;
     let out = PyDict::new(py);
-    out.set_item("eci", cx.eci.clone().into_pyarray(py))?;
-    out.set_item("pci", cx.pci.clone().into_pyarray(py))?;
-    out.set_item("diversity", cx.diversity.clone().into_pyarray(py))?;
-    out.set_item("ubiquity", cx.ubiquity.clone().into_pyarray(py))?;
+    out.set_item("eci", cx.eci.into_pyarray(py))?;
+    out.set_item("pci", cx.pci.into_pyarray(py))?;
+    out.set_item("diversity", cx.diversity.into_pyarray(py))?;
+    out.set_item("ubiquity", cx.ubiquity.into_pyarray(py))?;
     out.set_item(
         "kept_countries",
-        cx.kept_countries.iter().map(|&x| x as i64).collect::<Vec<_>>().into_pyarray(py),
+        cx.kept_countries.into_iter().map(|x| x as i64).collect::<Vec<_>>().into_pyarray(py),
     )?;
     out.set_item(
         "kept_products",
-        cx.kept_products.iter().map(|&x| x as i64).collect::<Vec<_>>().into_pyarray(py),
+        cx.kept_products.into_iter().map(|x| x as i64).collect::<Vec<_>>().into_pyarray(py),
     )?;
-    out.set_item("proximity", mat_to_py(py, &b.proximity))?;
-    out.set_item("density", mat_to_py(py, &b.density))?;
+    out.set_item("proximity", mat_to_py(py, b.proximity))?;
+    out.set_item("density", mat_to_py(py, b.density))?;
     out.set_item("eci_converged", cx.eci_converged)?;
     out.set_item("pci_converged", cx.pci_converged)?;
     out.set_item("eci_residual", cx.eci_residual)?;
@@ -94,7 +94,7 @@ fn rca<'py>(py: Python<'py>, exports: PyReadonlyArray2<f64>) -> PyResult<Bound<'
     let mat = to_matrix(&exports);
     validate_exports(&mat)?;
     let out = py.detach(|| core_rca(&mat));
-    Ok(mat_to_py(py, &out))
+    Ok(mat_to_py(py, out))
 }
 
 #[pyfunction]
@@ -113,7 +113,7 @@ fn bundle_from_exports_py<'py>(
     let b = py
         .detach(|| bundle_from_exports(&mat, threshold, max_iters, tol))
         .ok_or_else(|| PyValueError::new_err("complexity undefined for input"))?;
-    bundle_to_dict(py, &b)
+    bundle_to_dict(py, b)
 }
 
 #[pyfunction]
@@ -131,7 +131,7 @@ fn bundle_from_rca_py<'py>(
     let b = py
         .detach(|| bundle_from_rca(&mat, threshold, max_iters, tol))
         .ok_or_else(|| PyValueError::new_err("complexity undefined for input"))?;
-    bundle_to_dict(py, &b)
+    bundle_to_dict(py, b)
 }
 
 #[pyfunction]
@@ -148,7 +148,7 @@ fn bundle_from_m_py<'py>(
     let b = py
         .detach(|| bundle_from_m(&mat, max_iters, tol))
         .ok_or_else(|| PyValueError::new_err("complexity undefined for input"))?;
-    bundle_to_dict(py, &b)
+    bundle_to_dict(py, b)
 }
 
 #[pymodule]

@@ -19,11 +19,24 @@ The name is for César Hidalgo, co-author of the method it implements (Hidalgo a
 This repository is one piece of a larger personal research platform:
 
 - **TradeWeave** ([tradeweave.org](https://tradeweave.org)) is a trade-analytics platform built on BACI bilateral trade data. Its data-preparation scripts compute RCA, ECI, PCI, and proximity for every year and store the results as parquet files that the website then serves. Its `rca_matrix` parquet tree spans 1996 to 2024, 29 years, and the 2024 slice is 226 countries by 6,266 products (2026-09-07, counted with DuckDB over `data/parquet/rca_matrix/`). Those scripts were the original home of the slow `np.linalg.eig` step; `hidalgo` was built to replace it while reproducing the published rankings.
-- **BDPolicyLab** ([bdpolicylab.com](https://bdpolicylab.com)) is named in the design spec as a later consumer if it computes complexity metrics locally.
+- **BDPolicyLab** ([bdpolicylab.com](https://bdpolicylab.com)) is named in the design spec as a later consumer for local export-diversification and product-space diagnostics (for empirical context, Bangladesh's FY26 merchandise exports totaled USD 48,001.91M with 80.62% concentrated in RMG [HS 61–62, USD 38,701.15M], per [EPB's Nov 2026 Export Summary](https://objectstorage.ap-dcc-gazipur-1.oraclecloud15.com/n/axvjbnqprylg/b/V2Ministry/o/office-epb/2026/11/6a78f529-3b93-4726-8cbe-e59fe4764d0d.xlsx), checked 2026-12-25).
 
 An important architectural point from the design spec: all of this runs *locally*, on the researcher's own machine, during data preparation. The public web server only ever serves precomputed files. So `hidalgo` never runs on the server and the server needs no Rust installed. It is a workshop tool, not a deployed service.
 
 ## How it works end to end
+
+```text
+exports (C x P) ──► rca() ──► binarize(>= threshold) ──► M (C x P, binary 0/1)
+                                                               │
+                 ┌─────────────────────────────────────────────┼───────────────────────┐
+                 ▼                                             ▼                       ▼
+     eci_pci() [matrix-free S_c / S_p              proximity() [M^T M / max(k_p)]   density()
+      deflated power iter + SVD dual               parallel P x P symmetric phi     [M phi / colsum]
+      warm-start + joint sign rule]                            │                       │
+                 │                                             └───────────►───────────┘
+                 ▼                                                                     ▼
+   BundleResult { eci, pci, diversity, ubiquity, kept_*, proximity, density, diagnostics }
+```
 
 ### What goes in
 
@@ -39,7 +52,7 @@ There are three entry points, depending on how far along your data already is:
 
 The full Hidalgo-Hausmann bundle, in economist terms:
 
-1. **RCA (Balassa, 1965).** A country's share of a product in its export basket, divided by that product's share of world trade. Countries with zero exports and products nobody exports produce zero rows/columns with no division-by-zero surprises; the Python entry points validate that gross exports are finite and non-negative.
+1. **RCA (Balassa, 1965).** A country's share of a product in its export basket, divided by that product's share of world trade. Countries with zero exports and products nobody exports produce zero rows/columns with no division-by-zero surprises; extreme export magnitudes (`> 1e150` or `< 1e-150`) are rescaled by an exact power of two (`2^±512`) and wide dynamic-range ratios fall back to `(x / X_p) / (X_c / X)` so totals never overflow or underflow. The Python entry points validate that gross exports are 2D, real-valued, finite, and non-negative.
 2. **Binary specialization matrix M.** Entry is 1 where RCA is finite and `>= threshold` (default 1.0), else 0 (`NaN` and `±Inf` map to 0): "does this country meaningfully export this product?" `bundle_from_m` validates that `M` contains only binary `0/1` values.
 3. **Diversity and ubiquity.** Row and column sums of M: how many products a country exports competitively, and how many countries export a given product.
 4. **ECI and PCI (Hidalgo & Hausmann, 2009; Hausmann et al., 2014).** The second eigenvector of the country-side and product-side "reflections" matrices, standardized to mean 0 and population standard deviation 1 (`ddof=0`, matching NumPy `.std()`). The two eigenvectors are dual singular vectors of one matrix, so their signs are fixed jointly, not separately: ECI is oriented to correlate positively with diversity (the Atlas convention), and PCI then takes the sign that keeps it positively collinear with the mean ECI of each product's exporters, `D_p^-1 M^T ECI` (exactly `corr = +1` when `lambda2` is simple). Only when diversity is constant does the anchor move to PCI (negative correlation with ubiquity), with ECI following by the same duality. On real trade data both degree rules agree; on weakly nested matrices they can disagree, and orienting each side by its own rule then returns a PCI that is the exact negative of its ECI dual. Negative PCI values are preserved, never filtered.
@@ -120,9 +133,9 @@ To reproduce: `python tests/bench_compare.py` from the project environment, with
 
 Speed without verified correctness would be worthless for research. The test suite (`pytest tests/`) gates every change with three layers:
 
-1. **Algorithm proof, provenance-independent.** On the same input matrix, hidalgo must agree with NumPy's full `np.linalg.eig` / `np.linalg.eigh`. On TradeWeave's 2024 parquet (`tests/test_parity.py`) the assertion threshold is Spearman rank correlation > 0.9999999 for both ECI and PCI. Independently of external data, `tests/test_invariants.py` checks dense `np.linalg.eigh` parity (z-scores to `1e-9`, `lambda2` to `1e-12`), Balassa weighted-average conservation identities, scale and permutation invariance, zero-row/zero-column embedding, memory layouts (Fortran/strided), proximity/density bounds, and `ValueError` validation guards.
+1. **Algorithm proof, provenance-independent.** On the same input matrix, hidalgo must agree with NumPy's full `np.linalg.eig` / `np.linalg.eigh`. On TradeWeave's 2024 parquet ([`tests/test_parity.py`](tests/test_parity.py)) the assertion threshold is Spearman rank correlation > 0.9999999 for both ECI and PCI. Independently of external data, [`tests/test_invariants.py`](tests/test_invariants.py) checks dense `np.linalg.eigh` parity (z-scores to `1e-9`, `lambda2` to `1e-12`), Balassa weighted-average conservation identities, extreme-scale and wide-dynamic-range RCA invariance, transpose duality, high-multiplicity biregular and nearly-rank-1 topologies, permutation invariance, zero-row/zero-column embedding, non-contiguous/negative-stride/read-only/broadcast memory layouts, independent residual verification, proximity/density bounds, and `ValueError`/`TypeError` validation guards.
 2. **Deployed parity.** hidalgo must reproduce TradeWeave's published `eci_rankings` / `pci_rankings` ordering on the HS92 core catalog (Spearman > 0.99999), and its proximity must match the published `product_proximity` values to better than 1e-3. This is the layer that shows it can drop into the live pipeline without changing published results. (Core universe only, for the hybrid-PCI reason explained above.)
-3. **Rust-side unit tests.** 32 tests in `hidalgo-core` covering empty-dimension `Matrix`, Balassa RCA scale invariance and accounting identities, `NaN`/`Inf`/negative sanitization, paired/block-symmetric and disconnected bipartite graphs, rank-1 null-space non-convergence, ECI-PCI SVD duality and joint sign orientation (including a 400-matrix pseudo-random property test), uniform-ubiquity and uniform-diversity sign tie-breaking, proximity symmetry/bounds, density monotonicity, and cyclic-Jacobi oracle parity.
+3. **Rust-side unit tests.** 38 tests in `hidalgo-core` covering empty-dimension `Matrix`, Balassa RCA scale invariance (including `1e308`, `1e-320`, and 350-order dynamic ranges) and accounting identities, `NaN`/`Inf`/negative sanitization, paired/block-symmetric and disconnected bipartite graphs, biregular high-multiplicity and nearly-rank-1 matrices, rank-1 null-space non-convergence, scale-invariant warm-start deflation, constant-vector `zscore`/`corr` cancellation guards, transpose duality, ECI-PCI SVD duality and joint sign orientation (including a 400-matrix pseudo-random property test), uniform-ubiquity and uniform-diversity sign tie-breaking, proximity symmetry/bounds/non-finite guards, density monotonicity, and cyclic-Jacobi oracle parity.
 
 **TradeWeave parquet parity (re-measured 2026-12-25 on the agentbox2 parquet tree, year 2024, 5 checks passed, 0 failed):**
 
@@ -136,9 +149,9 @@ Speed without verified correctness would be worthless for research. The test sui
 
 The 2026-09-07 run on the laptop's parquet tree recorded PCI Spearman 1.000000000000; the 2026-12-25 figure is identical with and without the sign-orientation fix below, so the difference comes from the input tree, not the solver.
 
-**Historical bug note.** Prior to PR #2 (`fix/eci-numpy-parity`, merged into `main`), `test_algorithm_matches_numpy_eig` failed at ECI Spearman 0.9999989604 because the solver shifted to `(S + I)` and stopped on iterate step size rather than eigenvalue residual. Both were fixed in PR #2. A subsequent adversarial review (2026-12-24) caught and fixed four additional numerical/API edge cases: (a) `[1, -1, 1, -1, ...]` initialization collapsing to wrong eigenspaces on paired/block-symmetric graphs (fixed with SplitMix64 init + Kahan-Parlett two-pass deflation), (b) unreachable `lambda2 == 0` guard causing rank-1 matrices to claim `converged=True` on arbitrary seed values, (c) single `NaN`/negative export poisoning and `+Inf` RCA binarizing to 1, and (d) empty-column `matvec` panic plus missing binary validation on `bundle_from_m`. A cross-model review on 2026-12-25 found that ECI and PCI were oriented independently (ECI by diversity, PCI by ubiquity): on 1,157 of 2,936 converged random 0/1 matrices (4-8 rows and columns), the returned PCI was exactly anti-collinear with the mean ECI of its exporters. Signs are now fixed jointly through the ECI-PCI duality; TradeWeave 2024 parity is unchanged.
+**Historical bug note.** Prior to PR #2 (`fix/eci-numpy-parity`, merged into `main`), `test_algorithm_matches_numpy_eig` failed at ECI Spearman 0.9999989604 because the solver shifted to `(S + I)` and stopped on iterate step size rather than eigenvalue residual. Both were fixed in PR #2. A subsequent adversarial review (2026-12-24) caught and fixed four additional numerical/API edge cases: (a) `[1, -1, 1, -1, ...]` initialization collapsing to wrong eigenspaces on paired/block-symmetric graphs (fixed with SplitMix64 init + Kahan-Parlett two-pass deflation), (b) unreachable `lambda2 == 0` guard causing rank-1 matrices to claim `converged=True` on arbitrary seed values, (c) single `NaN`/negative export poisoning and `+Inf` RCA binarizing to 1, and (d) empty-column `matvec` panic plus missing binary validation on `bundle_from_m`. A cross-model review on 2026-12-25 found that ECI and PCI were oriented independently (ECI by diversity, PCI by ubiquity): on 1,157 of 2,936 converged random 0/1 matrices (4-8 rows and columns), the returned PCI was exactly anti-collinear with the mean ECI of its exporters. Signs are now fixed jointly through the ECI-PCI duality; TradeWeave 2024 parity is unchanged. A third hardening pass (2026-12-25) added power-of-two rescaling (`2^±512`) and an underflow-safe division fallback in `rca()` for extreme magnitudes (`1e308`, `1e-320`, and 350-order spans), explicit constant-vector guards and overflow/underflow-safe RMS scaling in `zscore()`/`corr()`, scale-invariant warm-start normalization before `w1` deflation in `eig.rs`, zero-clone PyO3 output array handoff (eliminating a ~325 MB duplicate copy at 6,266 products), PEP 561 `py.typed` stub discovery, and explicit `ValueError`/`TypeError` guards for non-2D, complex, non-numeric, and invalid `max_iters` Python inputs.
 
-The parity tests in `tests/test_parity.py` require the TradeWeave parquet data (and optional `duckdb`, `pandas`, `scipy`) locally and skip cleanly when absent. The full local verification gate (`bash scripts/verify.sh`) runs hygiene checks, `cargo test --workspace` (32 passed), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `ruff check` (when installed), and `pytest tests/` (10 data-independent tests passed; 3 TradeWeave parquet tests run when data is present).
+The parity tests in [`tests/test_parity.py`](tests/test_parity.py) require the TradeWeave parquet data (and optional `duckdb`, `pandas`, `scipy`) locally and skip cleanly when absent. The full local verification gate (`bash scripts/verify.sh`) runs hygiene checks, `cargo test --workspace` (38 passed), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `ruff check` (when installed), and `pytest tests/` (16 data-independent tests passed; 3 TradeWeave parquet tests run when data is present).
 
 ## Installing and using it
 
@@ -182,12 +195,12 @@ out["eci"], out["pci"], out["proximity"], out["density"]
 out["kept_countries"], out["kept_products"]  # indices mapping back to your rows/cols
 ```
 
-`bundle_from_exports(exports, ...)` computes RCA for you first; `bundle_from_m(m, ...)` takes a pre-binarized `0/1` matrix; `rca(exports)` returns just the RCA matrix. The package exports exactly these four names (`python/hidalgo/__init__.py`). Inputs may be any array-like (float, integer, or boolean arrays, nested lists); they are converted to `float64` before the Rust call, without a copy when already `float64`. Every bundle function accepts `max_iters` (default 100000) and `tol` (default 1e-12, must be finite and positive) for the eigenvector iteration; `bundle_from_exports` and `bundle_from_rca` also accept `threshold` (default 1.0, must be finite), while `bundle_from_m` does not, because its input is already binary. All three raise a `ValueError` ("complexity undefined for input") when fewer than 3 diversified countries or 3 exported products remain, when the matrix is rank-1 (`lambda2 == 0`), or when the eigenvector is constant (zero variance), and raise `ValueError` on invalid inputs (negative/non-finite exports, non-binary `M`, non-positive/non-finite `tol`, or non-finite `threshold`).
+`bundle_from_exports(exports, ...)` computes RCA for you first; `bundle_from_m(m, ...)` takes a pre-binarized `0/1` matrix; `rca(exports)` returns just the RCA matrix. The package exports exactly these four names ([`python/hidalgo/__init__.py`](python/hidalgo/__init__.py)) and ships PEP 561 type stubs ([`python/hidalgo/__init__.pyi`](python/hidalgo/__init__.pyi)). Inputs may be any 2D real-valued array-like (float, integer, or boolean arrays, nested lists); they are converted to `float64` before the Rust call, without a copy when already `float64`, while non-2D, complex, or non-numeric inputs raise an explicit `ValueError`. Every bundle function accepts `max_iters` (default 100000, non-negative integer) and `tol` (default 1e-12, must be finite and positive) for the eigenvector iteration; `bundle_from_exports` and `bundle_from_rca` also accept `threshold` (default 1.0, must be finite), while `bundle_from_m` does not, because its input is already binary. All three raise a `ValueError` ("complexity undefined for input") when fewer than 3 diversified countries or 3 exported products remain, when the matrix is rank-1 (`lambda2 == 0`), or when the eigenvector is constant (zero variance), and raise `ValueError`/`TypeError` on invalid inputs (negative/non-finite exports, non-binary `M`, negative/non-integer `max_iters`, non-positive/non-finite `tol`, or non-finite `threshold`).
 
 To run the full local verification gate (hygiene, `cargo test`, `cargo clippy -D warnings`, and `pytest`) or benchmark:
 
 ```bash
-uv pip install pytest                  # runs all 10 data-independent tests
+uv pip install pytest                  # runs all 16 data-independent tests
 bash scripts/verify.sh
 
 # Optional: TradeWeave parquet parity tests and benchmark (requires local parquet tree)
@@ -217,8 +230,9 @@ hidalgo/
     hidalgo-py/                 # the Python bridge (PyO3), builds to hidalgo._hidalgo
       src/lib.rs                #   validated NumPy arrays in, GIL-released compute, dict out
   python/hidalgo/               # the Python package a user imports
-    __init__.py                 #   friendly names for the bridge functions (float64 coercion)
+    __init__.py                 #   friendly names + 2D/real/max_iters guards (float64 coercion)
     __init__.pyi                #   type stubs (BundleResult TypedDict + signatures)
+    py.typed                    #   PEP 561 marker enabling downstream mypy/pyright checks
   tests/
     test_smoke.py               # quick no-data sanity checks
     test_invariants.py          # data-independent NumPy parity & mathematical invariant suite
@@ -235,8 +249,8 @@ hidalgo/
 Status, verified on `main` (2026-12-25):
 
 - Version 0.1.0 in all three manifests (`crates/hidalgo-core/Cargo.toml`, `crates/hidalgo-py/Cargo.toml`, `pyproject.toml`), licensed under MIT (`LICENSE`).
-- All eight Rust source files exist, `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly, `cargo test --workspace` passes (32 tests), `ruff check python/ tests/` passes (0 errors), and `pytest tests/` passes all 10 data-independent tests (3 parquet-gated parity tests skip cleanly when TradeWeave parquet is absent).
-- The unshifted residual-stopping solver (`fix/eci-numpy-parity`, PR #2) and PyO3/numpy 0.29 upgrade (PR #3) are merged on `main`, along with the 2026-12-24 numerical hardening (SplitMix64 init, Kahan-Parlett deflation, rank-1 null-space detection, SVD PCI warm-start, and strict input validation).
+- All eight Rust source files exist, `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly, `cargo test --workspace` passes (38 tests), `ruff check python/ tests/` passes (0 errors), and `pytest tests/` passes all 16 data-independent tests (3 parquet-gated parity tests skip cleanly when TradeWeave parquet is absent).
+- The unshifted residual-stopping solver (`fix/eci-numpy-parity`, PR #2) and PyO3/numpy 0.29 upgrade (PR #3) are merged on `main`, along with the 2026-12-24/25 numerical and API hardening (SplitMix64 init, Kahan-Parlett deflation, rank-1 null-space detection, SVD PCI warm-start, joint ECI/PCI sign duality, extreme-scale RCA stability, zero-clone PyO3 handoff, PEP 561 typing, and strict input validation).
 - Distribution is local-only by design: v1 explicitly does not publish to PyPI or crates.io. Consumers install with `maturin develop` or a locally built wheel.
 - The core crate has one runtime dependency (`rayon` 1.10) and one dev-dependency (`approx` 0.5). Python requires 3.9 or newer and NumPy 1.24 or newer (`pyproject.toml`).
 
@@ -278,6 +292,21 @@ Roadmap, per the implementation plan's final task: wire `hidalgo` into TradeWeav
 - **Virtual environment**: a private, project-local Python installation, so a project's packages never interfere with the system or with other projects.
 - **Wheel**: Python's binary package format; `maturin build --release` produces one so the compiled library can be installed elsewhere without recompiling.
 - **z-score**: standardizing a variable by subtracting its mean and dividing by its standard deviation; both ECI and PCI are reported as z-scores.
+
+## Citation
+
+If you use `hidalgo` in research, cite the software alongside Hidalgo & Hausmann (2009) and Hausmann et al. (2014):
+
+```bibtex
+@software{hossen_hidalgo_2026,
+  author  = {Hossen, Md Deluair},
+  title   = {hidalgo: Fast Rust Economic-Complexity Kernels (ECI, PCI, Proximity, Density)},
+  year    = {2026},
+  version = {0.1.0},
+  url     = {https://github.com/deluair/hidalgo},
+  license = {MIT}
+}
+```
 
 ## References
 

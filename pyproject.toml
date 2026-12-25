@@ -6,8 +6,19 @@ build-backend = "maturin"
 name = "hidalgo"
 version = "0.1.0"
 description = "Fast Rust economic-complexity kernels (ECI, PCI, proximity, density)"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Md Deluair Hossen" }]
 requires-python = ">=3.9"
 dependencies = ["numpy>=1.24"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+parity = ["duckdb", "pandas", "scipy"]
+
+[project.urls]
+Repository = "https://github.com/deluair/hidalgo"
 
 [tool.maturin]
 manifest-path = "crates/hidalgo-py/Cargo.toml"

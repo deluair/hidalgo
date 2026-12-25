@@ -26,7 +26,11 @@ pub fn proximity(m: &Matrix, kp: &[f64]) -> Matrix {
             }
             for b in 0..p {
                 let denom = kp[a].max(kp[b]);
-                rowout[b] = if denom > 0.0 { rowout[b] / denom } else { 0.0 };
+                rowout[b] = if kp[a].is_finite() && kp[b].is_finite() && denom > 0.0 {
+                    rowout[b] / denom
+                } else {
+                    0.0
+                };
             }
             rowout.into_iter()
         })
@@ -63,7 +67,11 @@ pub fn density(m: &Matrix, phi: &Matrix) -> Matrix {
                 }
             }
             for pj in 0..p {
-                out[pj] = if phi_colsum[pj] > 0.0 { out[pj] / phi_colsum[pj] } else { 0.0 };
+                out[pj] = if phi_colsum[pj].is_finite() && phi_colsum[pj] > 0.0 {
+                    out[pj] / phi_colsum[pj]
+                } else {
+                    0.0
+                };
             }
             out.into_iter()
         })
@@ -161,5 +169,33 @@ mod tests {
         for pj in 0..4 {
             assert!(d_more.get(1, pj) >= d.get(1, pj) - 1e-15);
         }
+    }
+
+    #[test]
+    fn proximity_and_density_handle_empty_and_nonfinite_inputs() {
+        for (c, p) in [(0, 0), (0, 3), (3, 0)] {
+            let m = Matrix::zeros(c, p);
+            let kp = vec![0.0; p];
+            let phi = proximity(&m, &kp);
+            assert_eq!((phi.rows, phi.cols), (p, p));
+            let d = density(&m, &phi);
+            assert_eq!((d.rows, d.cols), (c, p));
+        }
+
+        // Non-finite kp entries must yield 0.0 rather than NaN or using the other finite bound
+        let m = Matrix::from_row_major(2, 2, vec![1.0, 1.0, 1.0, 0.0]);
+        let phi = proximity(&m, &[f64::NAN, 1.0]);
+        assert!(phi.data.iter().all(|v| v.is_finite()));
+        assert_eq!(phi.get(0, 0), 0.0);
+        assert_eq!(phi.get(0, 1), 0.0);
+        assert_eq!(phi.get(1, 0), 0.0);
+        assert_abs_diff_eq!(phi.get(1, 1), 1.0, epsilon = 1e-12);
+
+        // Non-finite phi column sum produces 0.0 density for that product, never NaN
+        let phi_bad = Matrix::from_row_major(2, 2, vec![f64::INFINITY, 0.5, 0.5, 1.0]);
+        let d_bad = density(&m, &phi_bad);
+        assert!(d_bad.data.iter().all(|v| v.is_finite()));
+        assert_eq!(d_bad.get(0, 0), 0.0);
+        assert_eq!(d_bad.get(1, 0), 0.0);
     }
 }

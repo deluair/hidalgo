@@ -305,3 +305,212 @@ def test_deterministic_reproducibility():
     b = hidalgo.bundle_from_m(m)
     for key in ("eci", "pci", "proximity", "density"):
         assert np.array_equal(a[key], b[key])
+
+
+def test_rca_extreme_scale_invariance_and_wide_dynamic_range():
+    # Near f64::MAX (sums would overflow without power-of-two rescaling) and subnormals
+    for scale in (1e308, 1e-320):
+        ex = np.array([[scale, 0.0], [0.0, scale]], dtype=np.float64)
+        r = hidalgo.rca(ex)
+        assert np.allclose(r, [[2.0, 0.0], [0.0, 2.0]], atol=1e-12)
+
+    # 350 orders of magnitude span: product_tot / total underflows to 0, true RCA is 2.0
+    for big, small in ((1e150, 1e-200), (1e200, 1e-150)):
+        ex = np.array([[big, small], [big, 0.0]], dtype=np.float64)
+        r = hidalgo.rca(ex)
+        assert np.allclose(r, [[1.0, 2.0], [1.0, 0.0]], atol=1e-12)
+
+    # Full bundle_from_exports scale invariance across 500 orders of magnitude
+    base_ex = np.array([
+        [100.0, 80.0, 60.0, 10.0, 0.0],
+        [90.0, 70.0, 5.0, 0.0, 0.0],
+        [50.0, 5.0, 5.0, 90.0, 80.0],
+        [0.0, 0.0, 10.0, 80.0, 100.0],
+        [10.0, 60.0, 70.0, 0.0, 5.0],
+    ])
+    ref = hidalgo.bundle_from_exports(base_ex, tol=1e-13)
+    for factor in (1e250, 1e-250):
+        scaled = hidalgo.bundle_from_exports(base_ex * factor, tol=1e-13)
+        assert np.allclose(scaled["eci"], ref["eci"], atol=1e-12)
+        assert np.allclose(scaled["pci"], ref["pci"], atol=1e-12)
+
+
+def test_python_api_input_dimension_dtype_and_max_iters_guards():
+    valid_m = np.tri(5, 5, dtype=np.float64)
+
+    # 0D, 1D, 3D arrays raise explicit ValueError (not opaque PyO3 TypeError)
+    for bad_shape in (5.0, [1.0, 2.0, 3.0], np.ones((3, 3, 3))):
+        with pytest.raises(ValueError, match="2D array"):
+            hidalgo.rca(bad_shape)
+        with pytest.raises(ValueError, match="2D array"):
+            hidalgo.bundle_from_exports(bad_shape)
+        with pytest.raises(ValueError, match="2D array"):
+            hidalgo.bundle_from_rca(bad_shape)
+        with pytest.raises(ValueError, match="2D array"):
+            hidalgo.bundle_from_m(bad_shape)
+
+    # Complex inputs rejected rather than silently truncating imaginary parts
+    for dtype in (np.complex64, np.complex128):
+        z = np.array([[1 + 2j, 0], [0, 1]], dtype=dtype)
+        with pytest.raises(ValueError, match="real-valued"):
+            hidalgo.rca(z)
+        with pytest.raises(ValueError, match="real-valued"):
+            hidalgo.bundle_from_m(z)
+
+    # Non-numeric arrays rejected cleanly
+    with pytest.raises(ValueError, match="numeric"):
+        hidalgo.rca([["a", "b"], ["c", "d"]])
+
+    # max_iters validation: reject negative / bool / float; accept numpy integer
+    with pytest.raises(ValueError, match="non-negative"):
+        hidalgo.bundle_from_m(valid_m, max_iters=-1)
+    for bad_iters in (True, False, 1.5, "100"):
+        with pytest.raises(TypeError, match="max_iters"):
+            hidalgo.bundle_from_m(valid_m, max_iters=bad_iters)
+    ok_np_int = hidalgo.bundle_from_m(valid_m, max_iters=np.int64(5000))
+    assert ok_np_int["eci_converged"] and ok_np_int["pci_converged"]
+
+    # Empty 2D arrays: rca preserves shape; bundles raise complexity undefined
+    for shape in ((0, 0), (0, 5), (5, 0)):
+        empty = np.zeros(shape, dtype=np.float64)
+        r = hidalgo.rca(empty)
+        assert r.shape == shape and r.dtype == np.float64
+        with pytest.raises(ValueError, match="complexity undefined"):
+            hidalgo.bundle_from_m(empty)
+        with pytest.raises(ValueError, match="complexity undefined"):
+            hidalgo.bundle_from_exports(empty)
+
+
+def test_adversarial_memory_layouts_negative_strides_readonly_and_broadcast():
+    base = np.array([
+        [1.0, 1.0, 1.0, 1.0, 0.0],
+        [1.0, 1.0, 1.0, 0.0, 0.0],
+        [1.0, 1.0, 0.0, 0.0, 1.0],
+        [1.0, 0.0, 0.0, 1.0, 1.0],
+        [0.0, 0.0, 1.0, 0.0, 1.0],
+    ])
+    # Negative-stride reversed view must match contiguous copy bit-for-bit
+    rev_view = base[::-1, ::-1]
+    out_view = hidalgo.bundle_from_m(rev_view)
+    out_copy = hidalgo.bundle_from_m(rev_view.copy())
+    for key in ("eci", "pci", "proximity", "density"):
+        assert np.array_equal(out_view[key], out_copy[key])
+
+    # Read-only buffer and IEEE-754 negative zeros
+    ro = base.copy()
+    ro.setflags(write=False)
+    out_ro = hidalgo.bundle_from_m(ro)
+    out_neg_zero = hidalgo.bundle_from_m(np.where(base == 0.0, -0.0, base))
+    out_ref = hidalgo.bundle_from_m(base)
+    for key in ("eci", "pci", "proximity", "density"):
+        assert np.array_equal(out_ro[key], out_ref[key])
+        assert np.array_equal(out_neg_zero[key], out_ref[key])
+
+    # Zero-stride broadcast view
+    bcast = np.broadcast_to(np.array([10.0, 20.0, 30.0]), (4, 3))
+    r_bcast = hidalgo.rca(bcast)
+    assert np.allclose(r_bcast, np.ones((4, 3)), atol=1e-12)
+
+
+def test_adversarial_graph_topologies_high_multiplicity_and_nearly_rank_one():
+    # Complement of identity J_n - I_n: biregular, repeated lambda2 = 1/(n-1)^2,
+    # and negative singular value -1/(n-1) on 1^perp
+    for n in (3, 5, 8):
+        m = np.ones((n, n), dtype=np.float64) - np.eye(n, dtype=np.float64)
+        out = hidalgo.bundle_from_m(m, tol=1e-13)
+        expected_l2 = 1.0 / ((n - 1) ** 2)
+        assert out["eci_converged"] and out["pci_converged"]
+        assert np.isclose(out["eci_eigenvalue"], expected_l2, atol=1e-12)
+        assert np.isclose(out["pci_eigenvalue"], expected_l2, atol=1e-12)
+        kp = m.sum(axis=0)
+        assert np.isclose(_corr(out["pci"], (m.T @ out["eci"]) / kp), 1.0, atol=1e-11)
+
+    # Bipartite cycles (biregular k_c = k_p = 2): exact lambda2 = cos^2(pi / n)
+    for n in (4, 6, 8):
+        m = np.eye(n, dtype=np.float64) + np.roll(np.eye(n, dtype=np.float64), 1, axis=1)
+        out = hidalgo.bundle_from_m(m, tol=1e-13)
+        expected_l2 = float(np.cos(np.pi / n) ** 2)
+        assert out["eci_converged"] and out["pci_converged"]
+        assert np.isclose(out["eci_eigenvalue"], expected_l2, atol=1e-12)
+        assert np.isclose(_corr(out["pci"], (m.T @ out["eci"]) / m.sum(axis=0)), 1.0, atol=1e-11)
+
+    # Nearly rank-1: J_n - e_{00} has exact lambda2 = 1 / n^2
+    for n in (5, 20):
+        m = np.ones((n, n), dtype=np.float64)
+        m[0, 0] = 0.0
+        out = hidalgo.bundle_from_m(m, tol=1e-13)
+        ref_eci, ref_pci, ref_l2, _, _ = _numpy_reference(m)
+        assert out["eci_converged"] and out["pci_converged"]
+        assert np.isclose(out["eci_eigenvalue"], 1.0 / (n * n), atol=1e-12)
+        assert np.isclose(out["eci_eigenvalue"], ref_l2, atol=1e-12)
+        assert np.allclose(out["eci"], ref_eci, atol=1e-9)
+        assert np.allclose(out["pci"], ref_pci, atol=1e-9)
+
+    # Disconnected 3-component unbalanced graph: lambda2 == 1.0, duality preserved
+    m3 = np.zeros((7, 8), dtype=np.float64)
+    m3[0:2, 0:2] = 1.0
+    m3[2:4, 2:5] = [[1, 1, 0], [1, 1, 1]]
+    m3[4:7, 5:8] = [[1, 1, 1], [1, 1, 0], [1, 0, 0]]
+    out3 = hidalgo.bundle_from_m(m3, tol=1e-13)
+    assert out3["eci_converged"] and out3["pci_converged"]
+    assert np.isclose(out3["eci_eigenvalue"], 1.0, atol=1e-12)
+    assert np.isclose(out3["pci_eigenvalue"], 1.0, atol=1e-12)
+    assert np.isclose(_corr(out3["pci"], (m3.T @ out3["eci"]) / m3.sum(axis=0)), 1.0, atol=1e-11)
+
+
+def test_transpose_duality_and_extreme_aspect_ratios():
+    # Transpose symmetry: swapping countries and products maps (ECI, PCI) -> (-PCI, -ECI)
+    m = np.tri(7, 11, k=2, dtype=np.float64)
+    b1 = hidalgo.bundle_from_m(m, tol=1e-13)
+    b2 = hidalgo.bundle_from_m(m.T, tol=1e-13)
+    assert np.isclose(b1["eci_eigenvalue"], b2["eci_eigenvalue"], atol=1e-12)
+    assert np.allclose(b2["eci"], -b1["pci"], atol=1e-11)
+    assert np.allclose(b2["pci"], -b1["eci"], atol=1e-11)
+
+    # Extreme rectangular aspect ratios (3x150 and 150x3) match dense eigh
+    rng = np.random.default_rng(20261225)
+    wide = (rng.random((3, 150)) < 0.4).astype(np.float64)
+    wide[:, :3] = np.eye(3)
+    for mat in (wide, wide.T):
+        out = hidalgo.bundle_from_m(mat, tol=1e-13)
+        ref_eci, ref_pci, ref_l2, ref_phi, ref_dens = _numpy_reference(mat)
+        assert out["eci_converged"] and out["pci_converged"]
+        assert np.isclose(out["eci_eigenvalue"], ref_l2, atol=1e-12)
+        assert np.isclose(out["pci_eigenvalue"], ref_l2, atol=1e-12)
+        assert np.allclose(out["eci"], ref_eci, atol=1e-9)
+        assert np.allclose(out["pci"], ref_pci, atol=1e-9)
+        assert np.allclose(out["proximity"], ref_phi, atol=1e-12)
+        assert np.allclose(out["density"], ref_dens, atol=1e-12)
+
+
+def test_non_convergence_diagnostics_and_residual_definition():
+    m = np.tri(8, 10, k=1, dtype=np.float64)
+
+    # Zero iterations reports unconverged with finite positive residual and valid z-scores
+    unconv = hidalgo.bundle_from_m(m, max_iters=0, tol=1e-12)
+    assert not unconv["eci_converged"]
+    assert np.isfinite(unconv["eci_residual"]) and unconv["eci_residual"] > 1e-12
+    assert np.all(np.isfinite(unconv["eci"])) and np.all(np.isfinite(unconv["pci"]))
+
+    # Rank-1 all-ones must still raise even at max_iters=0
+    with pytest.raises(ValueError, match="complexity undefined"):
+        hidalgo.bundle_from_m(np.ones((5, 5), dtype=np.float64), max_iters=0)
+
+    # Independent verification that reported eci_residual equals ||S_c v - mu v||_2
+    conv = hidalgo.bundle_from_m(m, max_iters=100_000, tol=1e-13)
+    assert conv["eci_converged"] and conv["pci_converged"]
+    assert conv["eci_residual"] < 1e-13 and conv["pci_residual"] < 1e-13
+    mk = m[conv["kept_countries"]][:, conv["kept_products"]]
+    kc = mk.sum(axis=1)
+    kp = mk.sum(axis=0)
+    x = (mk / np.sqrt(kc)[:, None]) / np.sqrt(kp)[None, :]
+    sc = x @ x.T
+    # Recover symmetric-coordinate eigenvector v from z-scored eci:
+    # raw = eci * a + b with w1^T (sqrt(kc) * raw) = 0 => b = -(kc . eci) / sum(kc)
+    raw_up_to_scale = conv["eci"] - np.dot(kc, conv["eci"]) / kc.sum()
+    v = raw_up_to_scale * np.sqrt(kc)
+    v /= np.linalg.norm(v)
+    mu = float(v @ (sc @ v))
+    res_check = float(np.linalg.norm(sc @ v - mu * v))
+    assert np.isclose(mu, conv["eci_eigenvalue"], atol=1e-13)
+    assert np.isclose(res_check, conv["eci_residual"], atol=1e-14)

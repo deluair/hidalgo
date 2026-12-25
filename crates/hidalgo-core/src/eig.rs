@@ -209,9 +209,15 @@ where
     let mut v = match init {
         Some(u) if u.len() == n && u.iter().all(|x| x.is_finite()) => {
             let mut candidate = u.to_vec();
-            deflate_w1(&mut candidate, &w1);
-            if normalize(&mut candidate) > null_tol {
-                candidate
+            // Normalize before deflation so `> null_tol` tests the scale-invariant
+            // angle to `w1` rather than depending on the arbitrary norm of `u`.
+            if normalize(&mut candidate) > 0.0 {
+                deflate_w1(&mut candidate, &w1);
+                if normalize(&mut candidate) > null_tol {
+                    candidate
+                } else {
+                    init_vector(n, SEED_PRIMARY, &w1)
+                }
             } else {
                 init_vector(n, SEED_PRIMARY, &w1)
             }
@@ -580,6 +586,62 @@ mod tests {
                 bad_tol,
             );
             assert!(!g.converged);
+        }
+    }
+
+    #[test]
+    fn warm_start_scale_invariance_and_collinear_w1_rejection() {
+        let m = Matrix::from_row_major(
+            4,
+            5,
+            vec![
+                1., 1., 1., 0., 0.,
+                1., 1., 0., 0., 0.,
+                1., 0., 0., 1., 1.,
+                0., 0., 0., 1., 0.,
+            ],
+        );
+        let (kc, kp) = degree_vectors(&m);
+        let (oracle_l2, oracle_raw) = country_oracle(&m, &kc, &kp);
+        // Symmetric-coordinate eigenvector w2 = sqrt(kc) * raw
+        let mut w2: Vec<f64> = oracle_raw.iter().zip(&kc).map(|(&r, &d)| r * d.sqrt()).collect();
+        normalize(&mut w2);
+        let mut w1: Vec<f64> = kc.iter().map(|&d| d.sqrt()).collect();
+        normalize(&mut w1);
+
+        // Tiny-norm exact warm-start (1e-15 * w2) must be accepted and converge at 0 iters
+        let tiny_init: Vec<f64> = w2.iter().map(|&x| x * 1e-15).collect();
+        let got_tiny = second_eigenvector_with_init(
+            4,
+            &kc,
+            &kp,
+            |x| m.matvec(x),
+            |x| m.matvec_transpose(x),
+            1000,
+            1e-12,
+            Some(&tiny_init),
+        );
+        assert!(got_tiny.converged);
+        assert_eq!(got_tiny.iters, 0, "tiny-norm exact warm-start should converge immediately");
+        assert_abs_diff_eq!(got_tiny.eigenvalue, oracle_l2, epsilon = 1e-12);
+
+        // Huge-norm nearly-collinear w1 guess (1e10 * w1 + 1e-4 * w2 -> angle ~ 1e-14)
+        // plus degenerate zero / NaN guesses must cleanly fall back and still converge.
+        let near_w1: Vec<f64> = w1.iter().zip(&w2).map(|(&a, &b)| 1e10 * a + 1e-4 * b).collect();
+        for bad_init in [near_w1, vec![0.0; 4], vec![f64::NAN, 1.0, -1.0, 0.0]] {
+            let got = second_eigenvector_with_init(
+                4,
+                &kc,
+                &kp,
+                |x| m.matvec(x),
+                |x| m.matvec_transpose(x),
+                5000,
+                1e-13,
+                Some(&bad_init),
+            );
+            assert!(got.converged);
+            assert_abs_diff_eq!(got.eigenvalue, oracle_l2, epsilon = 1e-13);
+            assert_abs_diff_eq!(aligned_cos(&got.raw, &oracle_raw), 1.0, epsilon = 1e-14);
         }
     }
 }
