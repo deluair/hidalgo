@@ -514,3 +514,107 @@ def test_non_convergence_diagnostics_and_residual_definition():
     res_check = float(np.linalg.norm(sc @ v - mu * v))
     assert np.isclose(mu, conv["eci_eigenvalue"], atol=1e-13)
     assert np.isclose(res_check, conv["eci_residual"], atol=1e-14)
+
+
+def test_rca_full_f64_600_order_dynamic_range_and_subnormals():
+    # Regression: spans exceeding 300 orders when max_val > 1e150 must not
+    # underflow tiny cells before summing (exact binary-exponent normalization).
+    for big, small in ((1e151, 1e-180), (1e200, 1e-180), (1e308, 1e-300), (1e308, 1e-320)):
+        ex = np.array([[big, small], [big, 0.0]], dtype=np.float64)
+        r = hidalgo.rca(ex)
+        assert np.allclose(r, [[1.0, 2.0], [1.0, 0.0]], atol=1e-12)
+
+    # Tiny country exporting a mainstream product in a huge world (608 orders)
+    ex_tiny_c = np.array([[1e308, 1e308], [1e-300, 0.0]], dtype=np.float64)
+    r_tiny_c = hidalgo.rca(ex_tiny_c)
+    assert np.allclose(r_tiny_c, [[1.0, 1.0], [2.0, 0.0]], atol=1e-12)
+
+
+def test_python_api_rejects_temporal_string_and_bool_scalar_parameters():
+    valid_m = np.tri(5, 5, dtype=np.float64)
+
+    # Temporal, string (even numeric strings), bytes, and structured dtypes rejected
+    dt = np.array(
+        [["2026-01-01", "2026-01-02"], ["2026-01-03", "2026-01-04"]],
+        dtype="datetime64[D]",
+    )
+    td = np.array([[1, 2], [3, 4]], dtype="timedelta64[D]")
+    str_num = np.array([["10.0", "0.0"], ["0.0", "10.0"]])
+    bytes_num = np.array([[b"10.0", b"0.0"], [b"0.0", b"10.0"]])
+    structured = np.zeros((2, 2), dtype=[("a", "f8"), ("b", "f8")])
+    for bad in (dt, td, str_num, bytes_num, structured):
+        with pytest.raises(ValueError, match="numeric"):
+            hidalgo.rca(bad)
+        with pytest.raises(ValueError, match="numeric"):
+            hidalgo.bundle_from_m(bad)
+
+    # bool / np.bool_ / non-real scalar parameters rejected cleanly with TypeError
+    for bad_scalar in (True, False, np.bool_(True), "1.0", 1 + 0j, None):
+        with pytest.raises(TypeError, match="tol"):
+            hidalgo.bundle_from_m(valid_m, tol=bad_scalar)
+        with pytest.raises(TypeError, match="threshold"):
+            hidalgo.bundle_from_rca(valid_m, threshold=bad_scalar)
+        with pytest.raises(TypeError, match="threshold"):
+            hidalgo.bundle_from_exports(valid_m, threshold=bad_scalar)
+    with pytest.raises(TypeError, match="max_iters"):
+        hidalgo.bundle_from_m(valid_m, max_iters=np.bool_(True))
+
+    # Non-native big-endian float64 and float16 remain accepted and exact
+    for dtype in (">f8", np.float16):
+        ex = np.array([[10.0, 0.0], [0.0, 10.0]], dtype=dtype)
+        assert np.allclose(hidalgo.rca(ex), [[2.0, 0.0], [0.0, 2.0]], atol=1e-12)
+
+
+def test_mirrored_zero_degree_correlation_and_singleton_component_duality():
+    # Two identical mirrored blocks weakly bridged: non-constant degrees, yet
+    # corr(eci, kc) == 0 and corr(pci, kp) == 0 by symmetry; duality must hold.
+    block = np.tri(4, 4, dtype=np.float64)
+    m_mir = np.zeros((8, 8), dtype=np.float64)
+    m_mir[:4, :4] = block
+    m_mir[4:, 4:] = block
+    m_mir[3, 4] = 1.0
+    m_mir[7, 0] = 1.0
+    out_mir = hidalgo.bundle_from_m(m_mir, tol=1e-13)
+    _, _, ref_l2, _, _ = _numpy_reference(m_mir)
+    assert out_mir["eci_converged"] and out_mir["pci_converged"]
+    assert np.isclose(out_mir["eci_eigenvalue"], ref_l2, atol=1e-12)
+    assert np.isclose(out_mir["pci_eigenvalue"], ref_l2, atol=1e-12)
+    assert abs(_corr(out_mir["eci"], out_mir["diversity"])) < 1e-12
+    assert np.isclose(
+        _corr(out_mir["pci"], (m_mir.T @ out_mir["eci"]) / m_mir.sum(axis=0)),
+        1.0,
+        atol=1e-12,
+    )
+
+    # Singleton isolated component (1x1) alongside a 5x5 nested block: lambda2 == 1.0
+    m_sing = np.zeros((6, 6), dtype=np.float64)
+    m_sing[0, 0] = 1.0
+    m_sing[1:, 1:] = np.tri(5, 5, dtype=np.float64)
+    out_sing = hidalgo.bundle_from_m(m_sing, tol=1e-13)
+    assert out_sing["eci_converged"] and out_sing["pci_converged"]
+    assert np.isclose(out_sing["eci_eigenvalue"], 1.0, atol=1e-12)
+    assert np.isclose(out_sing["pci_eigenvalue"], 1.0, atol=1e-12)
+    assert np.isclose(
+        _corr(out_sing["pci"], (m_sing.T @ out_sing["eci"]) / m_sing.sum(axis=0)),
+        1.0,
+        atol=1e-12,
+    )
+
+
+def test_very_small_lambda2_nearly_rank_one_large_n():
+    # J_n - e_{00} has exact lambda2 = 1 / n^2 (down to 2.5e-5 at n=200);
+    # solver must converge cleanly without triggering the null-space guard.
+    for n in (100, 200):
+        m = np.ones((n, n), dtype=np.float64)
+        m[0, 0] = 0.0
+        out = hidalgo.bundle_from_m(m, tol=1e-13)
+        expected = 1.0 / (n * n)
+        assert out["eci_converged"] and out["pci_converged"]
+        assert out["eci_residual"] < 1e-13 and out["pci_residual"] < 1e-13
+        assert np.isclose(out["eci_eigenvalue"], expected, atol=1e-12)
+        assert np.isclose(out["pci_eigenvalue"], expected, atol=1e-12)
+        assert np.isclose(
+            _corr(out["pci"], (m.T @ out["eci"]) / m.sum(axis=0)),
+            1.0,
+            atol=1e-11,
+        )

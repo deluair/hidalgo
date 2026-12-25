@@ -25,9 +25,12 @@ pub fn proximity(m: &Matrix, kp: &[f64]) -> Matrix {
                 }
             }
             for b in 0..p {
-                let denom = kp[a].max(kp[b]);
-                rowout[b] = if kp[a].is_finite() && kp[b].is_finite() && denom > 0.0 {
-                    rowout[b] / denom
+                rowout[b] = if kp[a].is_finite()
+                    && kp[b].is_finite()
+                    && kp[a] > 0.0
+                    && kp[b] > 0.0
+                {
+                    rowout[b] / kp[a].max(kp[b])
                 } else {
                     0.0
                 };
@@ -197,5 +200,17 @@ mod tests {
         assert!(d_bad.data.iter().all(|v| v.is_finite()));
         assert_eq!(d_bad.get(0, 0), 0.0);
         assert_eq!(d_bad.get(1, 0), 0.0);
+    }
+
+    #[test]
+    fn proximity_rejects_negative_ubiquity_entries() {
+        // Negative ubiquity is undefined and must zero out that product's row/col
+        // rather than dividing by the other product's positive ubiquity.
+        let m = Matrix::from_row_major(2, 2, vec![1.0, 1.0, 0.0, 1.0]);
+        let phi = proximity(&m, &[-1.0, 2.0]);
+        assert_eq!(phi.get(0, 0), 0.0);
+        assert_eq!(phi.get(0, 1), 0.0);
+        assert_eq!(phi.get(1, 0), 0.0);
+        assert_abs_diff_eq!(phi.get(1, 1), 1.0, epsilon = 1e-12);
     }
 }

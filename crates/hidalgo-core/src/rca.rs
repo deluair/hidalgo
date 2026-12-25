@@ -2,17 +2,56 @@
 
 use crate::matrix::Matrix;
 
+/// Exact IEEE-754 decomposition of a finite positive `f64` into `(m, e)` with
+/// `x == m * 2^e` and `m in [1.0, 2.0)`. Preserves all 53 mantissa bits,
+/// including subnormals (`x < f64::MIN_POSITIVE`).
+#[inline]
+fn frexp_pos(x: f64) -> (f64, i32) {
+    debug_assert!(x.is_finite() && x > 0.0);
+    let (norm_x, bias_adj) = if x < f64::MIN_POSITIVE {
+        (x * 2.0_f64.powi(64), -64)
+    } else {
+        (x, 0)
+    };
+    let bits = norm_x.to_bits();
+    let exp = (((bits >> 52) & 0x7ff) as i32) - 1023 + bias_adj;
+    let mant_bits = (bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52);
+    (f64::from_bits(mant_bits), exp)
+}
+
+/// Exact scaling `x * 2^exp` without intermediate `2^exp` overflow/underflow
+/// even when `|exp| > 1022`.
+#[inline]
+fn scale_pow2(mut x: f64, mut exp: i32) -> f64 {
+    while exp > 512 {
+        x *= 2.0_f64.powi(512);
+        exp -= 512;
+        if !x.is_finite() {
+            return x;
+        }
+    }
+    while exp < -512 {
+        x *= 2.0_f64.powi(-512);
+        exp += 512;
+        if x == 0.0 {
+            return 0.0;
+        }
+    }
+    x * 2.0_f64.powi(exp)
+}
+
 /// Balassa (1965) RCA on an exports matrix (rows = countries, cols = products).
 ///
 /// Non-finite or negative entries are treated as zero exports so a single
 /// malformed cell cannot poison world totals or shares; zero-export countries
 /// and unexported products produce zero rows/columns with no division by zero.
 ///
-/// Scale-invariant across the full `f64` dynamic range: extreme export
-/// magnitudes (`> 1e150` or `< 1e-150`) are rescaled by an exact power of two
-/// (`2^±512`) so totals cannot overflow or underflow without changing mantissa
-/// bits, and wide-dynamic-range cells whose `product_tot / total` share
-/// underflows fall back to the algebraically equivalent `(x / X_p) / (X_c / X)`.
+/// Scale-invariant across the full `f64` dynamic range: ordinary export
+/// magnitudes (`[1e-140, 1e140]`) take the zero-overhead fast path, while
+/// extreme or wide-dynamic-range matrices (even spanning `1e308` and `1e-320`
+/// in the same matrix) decompose per-row, per-column, and global totals into
+/// exact IEEE-754 mantissa + binary-exponent pairs so no intermediate sum or
+/// share can overflow or underflow.
 pub fn rca(exports: &Matrix) -> Matrix {
     let (c, p) = (exports.rows, exports.cols);
     let mut out = Matrix::zeros(c, p);
@@ -21,75 +60,127 @@ pub fn rca(exports: &Matrix) -> Matrix {
     }
 
     let mut max_val = 0.0f64;
+    let mut min_pos = f64::INFINITY;
     for &raw in &exports.data {
-        if raw.is_finite() && raw > max_val {
-            max_val = raw;
+        if raw.is_finite() && raw > 0.0 {
+            if raw > max_val {
+                max_val = raw;
+            }
+            if raw < min_pos {
+                min_pos = raw;
+            }
         }
     }
     if max_val == 0.0 {
         return out;
     }
 
-    // Exact power-of-two exponent shift preserves all 53 mantissa bits.
-    // Normal export scales (1e-150..=1e150) use scale = 1.0 (no-op).
-    let scale = if max_val > 1e150 {
-        2.0_f64.powi(-512)
-    } else if max_val < 1e-150 {
-        2.0_f64.powi(512)
-    } else {
-        1.0
-    };
+    // Fast path: all positive entries sit comfortably inside normal f64 range
+    // so sums and ratios cannot overflow or underflow.
+    if max_val <= 1e140 && min_pos >= 1e-140 {
+        let mut country_tot = vec![0.0; c];
+        let mut product_tot = vec![0.0; p];
+        for (i, ct_slot) in country_tot.iter_mut().enumerate() {
+            let row = exports.row(i);
+            let mut row_sum = 0.0;
+            for (acc, &raw) in product_tot.iter_mut().zip(row) {
+                if raw.is_finite() && raw > 0.0 {
+                    row_sum += raw;
+                    *acc += raw;
+                }
+            }
+            *ct_slot = row_sum;
+        }
 
-    let mut country_tot = vec![0.0; c];
-    let mut product_tot = vec![0.0; p];
-    for (i, ct_slot) in country_tot.iter_mut().enumerate() {
-        let row = exports.row(i);
-        let mut row_sum = 0.0;
-        for (acc, &raw) in product_tot.iter_mut().zip(row) {
-            if raw.is_finite() && raw > 0.0 {
-                let v = raw * scale;
-                row_sum += v;
-                *acc += v;
+        let total: f64 = country_tot.iter().sum();
+        if !total.is_finite() || total <= 0.0 {
+            return out;
+        }
+
+        let product_share: Vec<f64> = product_tot.iter().map(|&pt| pt / total).collect();
+        for (i, &ct) in country_tot.iter().enumerate() {
+            if ct <= 0.0 {
+                continue;
+            }
+            let row = exports.row(i);
+            for (j, (&raw, &den)) in row.iter().zip(&product_share).enumerate() {
+                if den > 0.0 && raw.is_finite() && raw > 0.0 {
+                    out.set(i, j, (raw / ct) / den);
+                }
             }
         }
-        *ct_slot = row_sum;
-    }
-
-    let total: f64 = country_tot.iter().sum();
-    if !total.is_finite() || total <= 0.0 {
         return out;
     }
 
-    let product_share: Vec<f64> = product_tot.iter().map(|&pt| pt / total).collect();
-    for (i, &ct) in country_tot.iter().enumerate() {
-        if ct <= 0.0 {
+    // Extreme-scale / wide-dynamic-range path: exact per-row, per-column, and
+    // global binary-exponent normalization preserves all 53 mantissa bits.
+    let mut row_max = vec![0.0f64; c];
+    let mut col_max = vec![0.0f64; p];
+    for (i, rm) in row_max.iter_mut().enumerate() {
+        let row = exports.row(i);
+        let mut r_best = 0.0f64;
+        for (cm, &raw) in col_max.iter_mut().zip(row) {
+            if raw.is_finite() && raw > 0.0 {
+                if raw > r_best {
+                    r_best = raw;
+                }
+                if raw > *cm {
+                    *cm = raw;
+                }
+            }
+        }
+        *rm = r_best;
+    }
+
+    let r_exp: Vec<i32> =
+        row_max.iter().map(|&v| if v > 0.0 { frexp_pos(v).1 } else { 0 }).collect();
+    let c_exp: Vec<i32> =
+        col_max.iter().map(|&v| if v > 0.0 { frexp_pos(v).1 } else { 0 }).collect();
+    let g_exp = frexp_pos(max_val).1;
+
+    let mut row_sum_norm = vec![0.0f64; c];
+    let mut col_sum_norm = vec![0.0f64; p];
+    for i in 0..c {
+        if row_max[i] == 0.0 {
             continue;
         }
+        let re = r_exp[i];
         let row = exports.row(i);
-        for (j, ((&raw, &den), &pt)) in row
-            .iter()
-            .zip(&product_share)
-            .zip(&product_tot)
-            .enumerate()
-        {
-            if pt <= 0.0 || !raw.is_finite() || raw <= 0.0 {
+        let mut r_acc = 0.0f64;
+        for (j, &raw) in row.iter().enumerate() {
+            if raw.is_finite() && raw > 0.0 {
+                r_acc += scale_pow2(raw, -re);
+                col_sum_norm[j] += scale_pow2(raw, -c_exp[j]);
+            }
+        }
+        row_sum_norm[i] = r_acc;
+    }
+
+    let mut total_norm = 0.0f64;
+    for i in 0..c {
+        if row_max[i] > 0.0 {
+            total_norm += scale_pow2(row_sum_norm[i], r_exp[i] - g_exp);
+        }
+    }
+    if !total_norm.is_finite() || total_norm <= 0.0 {
+        return out;
+    }
+
+    for i in 0..c {
+        if row_max[i] == 0.0 {
+            continue;
+        }
+        let rs = row_sum_norm[i];
+        let re = r_exp[i];
+        let row = exports.row(i);
+        for (j, &raw) in row.iter().enumerate() {
+            if col_max[j] == 0.0 || !raw.is_finite() || raw <= 0.0 {
                 continue;
             }
-            let v = raw * scale;
-            let c_share_in_p = v / ct;
-            let rca_val = if den > 0.0 && c_share_in_p > 0.0 {
-                c_share_in_p / den
-            } else {
-                // Underflow-safe exact identity: (v / ct) / (pt / total) == (v / pt) / (ct / total)
-                let p_ratio = v / pt;
-                let c_share = ct / total;
-                if p_ratio > 0.0 && c_share > 0.0 {
-                    p_ratio / c_share
-                } else {
-                    (v.ln() - pt.ln() + total.ln() - ct.ln()).exp()
-                }
-            };
-            out.set(i, j, rca_val);
+            let (x_norm, x_exp) = frexp_pos(raw);
+            let mant = (x_norm * total_norm) / (rs * col_sum_norm[j]);
+            let exp = (x_exp - c_exp[j]) + (g_exp - re);
+            out.set(i, j, scale_pow2(mant, exp));
         }
     }
     out
@@ -246,6 +337,43 @@ mod tests {
             let r = rca(&Matrix::zeros(rows, cols));
             assert_eq!((r.rows, r.cols), (rows, cols));
             assert!(r.data.iter().all(|&v| v == 0.0));
+        }
+    }
+
+    #[test]
+    fn rca_full_f64_dynamic_range_600_orders_no_underflow() {
+        // Regression: global 2^-512 scaling when max_val > 1e150 previously
+        // underflowed tiny entries (e.g. 1e-180) to 0.0 before summing,
+        // silently collapsing true RCA = 2.0 to 0.0.
+        for (big, small) in [
+            (1e151, 1e-180),
+            (1e200, 1e-180),
+            (1e308, 1e-300),
+            (1e308, 1e-320),
+        ] {
+            let ex = Matrix::from_row_major(2, 2, vec![big, small, big, 0.0]);
+            let r = rca(&ex);
+            assert_abs_diff_eq!(r.get(0, 0), 1.0, epsilon = 1e-12);
+            assert_abs_diff_eq!(r.get(0, 1), 2.0, epsilon = 1e-12);
+            assert_abs_diff_eq!(r.get(1, 0), 1.0, epsilon = 1e-12);
+            assert_abs_diff_eq!(r.get(1, 1), 0.0, epsilon = 1e-12);
+        }
+
+        // Tiny country exporting a mainstream product in a huge world:
+        // country 1 has 100% of its basket in product 0 while product 0 is 50%
+        // of world exports -> exact RCA[1, 0] == 2.0 across 608 orders of magnitude.
+        let ex_tiny_c = Matrix::from_row_major(2, 2, vec![1e308, 1e308, 1e-300, 0.0]);
+        let r_tiny_c = rca(&ex_tiny_c);
+        assert_abs_diff_eq!(r_tiny_c.get(0, 0), 1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(r_tiny_c.get(0, 1), 1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(r_tiny_c.get(1, 0), 2.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(r_tiny_c.get(1, 1), 0.0, epsilon = 1e-12);
+
+        // Verify exact frexp_pos / scale_pow2 roundtrip across subnormals & MAX
+        for x in [f64::from_bits(1), 1e-320, f64::MIN_POSITIVE, 1.0, 1e150, f64::MAX] {
+            let (m, e) = frexp_pos(x);
+            assert!((1.0..2.0).contains(&m));
+            assert_eq!(scale_pow2(m, e), x);
         }
     }
 }

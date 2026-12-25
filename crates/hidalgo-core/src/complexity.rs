@@ -22,11 +22,22 @@ pub struct ComplexityResult {
     pub pci_eigenvalue: f64,
 }
 
+fn safe_mean(v: &[f64]) -> f64 {
+    let n = v.len() as f64;
+    let m = v.iter().sum::<f64>() / n;
+    if m.is_finite() {
+        m
+    } else {
+        v.iter().map(|&x| x / n).sum()
+    }
+}
+
 /// Population standardization (ddof=0), matching NumPy `.std()`.
 ///
 /// Explicitly rejects constant vectors before computing deviations (avoiding
 /// IEEE-754 `mean != v[0]` roundoff producing fake unit z-scores on `[0.1; 3]`),
-/// and rescales deviations if raw squared variance overflows or underflows.
+/// and rescales deviations if raw squared variance or extreme opposite-sign
+/// differences overflow or underflow.
 fn zscore(v: &[f64]) -> Option<Vec<f64>> {
     if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
         return None;
@@ -35,35 +46,30 @@ fn zscore(v: &[f64]) -> Option<Vec<f64>> {
         return None;
     }
     let n = v.len() as f64;
-    let mean = v.iter().sum::<f64>() / n;
-    if !mean.is_finite() {
-        let mean_safe: f64 = v.iter().map(|&x| x / n).sum();
-        let max_dev = v.iter().map(|&x| (x - mean_safe).abs()).fold(0.0f64, f64::max);
-        if !max_dev.is_finite() || max_dev == 0.0 {
-            return None;
-        }
-        let sd_scaled =
-            (v.iter().map(|&x| ((x - mean_safe) / max_dev).powi(2)).sum::<f64>() / n).sqrt();
-        if !sd_scaled.is_finite() || sd_scaled == 0.0 {
-            return None;
-        }
-        return Some(v.iter().map(|&x| ((x - mean_safe) / max_dev) / sd_scaled).collect());
-    }
+    let mean = safe_mean(v);
     let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
     let sd = var.sqrt();
     if sd.is_finite() && sd > 0.0 {
         return Some(v.iter().map(|x| (x - mean) / sd).collect());
     }
-    // Overflow/underflow fallback on non-constant finite vectors (e.g. ~1e-200 or ~1e200)
+    // Overflow/underflow fallback on non-constant finite vectors (e.g. ~1e-200,
+    // ~1e200, or opposite-sign values near +/-f64::MAX whose x - mean overflows).
     let max_dev = v.iter().map(|&x| (x - mean).abs()).fold(0.0f64, f64::max);
-    if !max_dev.is_finite() || max_dev == 0.0 {
+    let (scale, half_mean) = if max_dev.is_finite() && max_dev > 0.0 {
+        (1.0, mean)
+    } else {
+        (0.5, 0.5 * mean)
+    };
+    let devs: Vec<f64> = v.iter().map(|&x| x * scale - half_mean).collect();
+    let max_s = devs.iter().map(|&d| d.abs()).fold(0.0f64, f64::max);
+    if !max_s.is_finite() || max_s == 0.0 {
         return None;
     }
-    let sd_scaled = (v.iter().map(|&x| ((x - mean) / max_dev).powi(2)).sum::<f64>() / n).sqrt();
+    let sd_scaled = (devs.iter().map(|&d| (d / max_s).powi(2)).sum::<f64>() / n).sqrt();
     if !sd_scaled.is_finite() || sd_scaled == 0.0 {
         return None;
     }
-    Some(v.iter().map(|&x| ((x - mean) / max_dev) / sd_scaled).collect())
+    Some(devs.into_iter().map(|d| (d / max_s) / sd_scaled).collect())
 }
 
 fn corr(a: &[f64], b: &[f64]) -> f64 {
@@ -76,9 +82,8 @@ fn corr(a: &[f64], b: &[f64]) -> f64 {
     if a.iter().all(|&x| x == a[0]) || b.iter().all(|&x| x == b[0]) {
         return 0.0;
     }
-    let n = a.len() as f64;
-    let ma = a.iter().sum::<f64>() / n;
-    let mb = b.iter().sum::<f64>() / n;
+    let ma = safe_mean(a);
+    let mb = safe_mean(b);
     let (mut cov, mut va, mut vb) = (0.0, 0.0, 0.0);
     for (&ai, &bi) in a.iter().zip(b) {
         let (da, db) = (ai - ma, bi - mb);
@@ -89,18 +94,30 @@ fn corr(a: &[f64], b: &[f64]) -> f64 {
     if va.is_finite() && vb.is_finite() && va > 0.0 && vb > 0.0 {
         return cov / (va.sqrt() * vb.sqrt());
     }
-    // Overflow/underflow fallback for extreme-magnitude vectors
-    let sa = a.iter().map(|&x| (x - ma).abs()).fold(0.0f64, f64::max);
-    let sb = b.iter().map(|&x| (x - mb).abs()).fold(0.0f64, f64::max);
-    if !sa.is_finite() || !sb.is_finite() || sa == 0.0 || sb == 0.0 {
-        return 0.0;
-    }
+    // Overflow/underflow fallback for extreme-magnitude or opposite-sign vectors
+    let scaled_devs = |xs: &[f64], m: f64| -> Option<(Vec<f64>, f64)> {
+        let raw_max = xs.iter().map(|&x| (x - m).abs()).fold(0.0f64, f64::max);
+        let (k, km) = if raw_max.is_finite() && raw_max > 0.0 {
+            (1.0, m)
+        } else {
+            (0.5, 0.5 * m)
+        };
+        let d: Vec<f64> = xs.iter().map(|&x| x * k - km).collect();
+        let s = d.iter().map(|&v| v.abs()).fold(0.0f64, f64::max);
+        if !s.is_finite() || s == 0.0 {
+            None
+        } else {
+            Some((d, s))
+        }
+    };
+    let Some((da_vec, sa)) = scaled_devs(a, ma) else { return 0.0 };
+    let Some((db_vec, sb)) = scaled_devs(b, mb) else { return 0.0 };
     let (mut cov_s, mut va_s, mut vb_s) = (0.0, 0.0, 0.0);
-    for (&ai, &bi) in a.iter().zip(b) {
-        let (da, db) = ((ai - ma) / sa, (bi - mb) / sb);
-        cov_s += da * db;
-        va_s += da * da;
-        vb_s += db * db;
+    for (&da, &db) in da_vec.iter().zip(&db_vec) {
+        let (na, nb) = (da / sa, db / sb);
+        cov_s += na * nb;
+        va_s += na * na;
+        vb_s += nb * nb;
     }
     if !va_s.is_finite() || !vb_s.is_finite() || va_s == 0.0 || vb_s == 0.0 {
         0.0
@@ -690,5 +707,22 @@ mod tests {
             ],
         );
         assert!(eci_pci(&m, 1000, 1e-12).is_none());
+    }
+
+    #[test]
+    fn zscore_and_corr_handle_overflowing_means_and_opposite_sign_extremes() {
+        // Opposite-sign values near +/-f64::MAX where (x - mean) overflows without halving
+        let v_opp = vec![-1.5e308, 1.5e308, 1.5e308];
+        let z = zscore(&v_opp).expect("opposite-sign extreme vector should z-score");
+        let inv_sqrt2 = 0.5_f64.sqrt();
+        assert_abs_diff_eq!(z[0], -2.0_f64.sqrt(), epsilon = 1e-12);
+        assert_abs_diff_eq!(z[1], inv_sqrt2, epsilon = 1e-12);
+        assert_abs_diff_eq!(z[2], inv_sqrt2, epsilon = 1e-12);
+        assert_abs_diff_eq!(corr(&v_opp, &[-1.0, 1.0, 1.0]), 1.0, epsilon = 1e-12);
+
+        // Overflowing raw sum in corr() (1e308 + 1e308 > f64::MAX) must use safe_mean
+        let v_sum_ovf = vec![1e308, 1e308, 0.0];
+        assert_abs_diff_eq!(corr(&v_sum_ovf, &[1.0, 1.0, 0.0]), 1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(corr(&[1.0, 1.0, 0.0], &v_sum_ovf), 1.0, epsilon = 1e-12);
     }
 }
