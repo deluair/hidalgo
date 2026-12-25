@@ -13,6 +13,9 @@ use pyo3::types::PyDict;
 fn to_matrix(arr: &PyReadonlyArray2<f64>) -> Matrix {
     let a = arr.as_array();
     let (rows, cols) = (a.nrows(), a.ncols());
+    if let Some(slice) = a.as_slice() {
+        return Matrix::from_row_major(rows, cols, slice.to_vec());
+    }
     let mut data = Vec::with_capacity(rows * cols);
     for i in 0..rows {
         for j in 0..cols {
@@ -20,6 +23,38 @@ fn to_matrix(arr: &PyReadonlyArray2<f64>) -> Matrix {
         }
     }
     Matrix::from_row_major(rows, cols, data)
+}
+
+fn validate_exports(m: &Matrix) -> PyResult<()> {
+    if m.data.iter().all(|&v| v.is_finite() && v >= 0.0) {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err("exports must be finite and non-negative"))
+    }
+}
+
+fn validate_binary_m(m: &Matrix) -> PyResult<()> {
+    if m.data.iter().all(|&v| v == 0.0 || v == 1.0) {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err("m must contain only binary 0/1 values"))
+    }
+}
+
+fn validate_threshold(threshold: f64) -> PyResult<()> {
+    if threshold.is_finite() {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err("threshold must be finite"))
+    }
+}
+
+fn validate_tol(tol: f64) -> PyResult<()> {
+    if tol.is_finite() && tol > 0.0 {
+        Ok(())
+    } else {
+        Err(PyValueError::new_err("tol must be finite and positive"))
+    }
 }
 
 fn mat_to_py<'py>(py: Python<'py>, m: &Matrix) -> Bound<'py, PyArray2<f64>> {
@@ -49,12 +84,17 @@ fn bundle_to_dict<'py>(py: Python<'py>, b: &Bundle) -> PyResult<Bound<'py, PyDic
     out.set_item("pci_converged", cx.pci_converged)?;
     out.set_item("eci_residual", cx.eci_residual)?;
     out.set_item("pci_residual", cx.pci_residual)?;
+    out.set_item("eci_eigenvalue", cx.eci_eigenvalue)?;
+    out.set_item("pci_eigenvalue", cx.pci_eigenvalue)?;
     Ok(out)
 }
 
 #[pyfunction]
-fn rca<'py>(py: Python<'py>, exports: PyReadonlyArray2<f64>) -> Bound<'py, PyArray2<f64>> {
-    mat_to_py(py, &core_rca(&to_matrix(&exports)))
+fn rca<'py>(py: Python<'py>, exports: PyReadonlyArray2<f64>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    let mat = to_matrix(&exports);
+    validate_exports(&mat)?;
+    let out = py.detach(|| core_rca(&mat));
+    Ok(mat_to_py(py, &out))
 }
 
 #[pyfunction]
@@ -66,7 +106,12 @@ fn bundle_from_exports_py<'py>(
     max_iters: usize,
     tol: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let b = bundle_from_exports(&to_matrix(&exports), threshold, max_iters, tol)
+    let mat = to_matrix(&exports);
+    validate_exports(&mat)?;
+    validate_threshold(threshold)?;
+    validate_tol(tol)?;
+    let b = py
+        .detach(|| bundle_from_exports(&mat, threshold, max_iters, tol))
         .ok_or_else(|| PyValueError::new_err("complexity undefined for input"))?;
     bundle_to_dict(py, &b)
 }
@@ -80,7 +125,11 @@ fn bundle_from_rca_py<'py>(
     max_iters: usize,
     tol: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let b = bundle_from_rca(&to_matrix(&rca), threshold, max_iters, tol)
+    let mat = to_matrix(&rca);
+    validate_threshold(threshold)?;
+    validate_tol(tol)?;
+    let b = py
+        .detach(|| bundle_from_rca(&mat, threshold, max_iters, tol))
         .ok_or_else(|| PyValueError::new_err("complexity undefined for input"))?;
     bundle_to_dict(py, &b)
 }
@@ -93,7 +142,11 @@ fn bundle_from_m_py<'py>(
     max_iters: usize,
     tol: f64,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let b = bundle_from_m(&to_matrix(&m), max_iters, tol)
+    let mat = to_matrix(&m);
+    validate_binary_m(&mat)?;
+    validate_tol(tol)?;
+    let b = py
+        .detach(|| bundle_from_m(&mat, max_iters, tol))
         .ok_or_else(|| PyValueError::new_err("complexity undefined for input"))?;
     bundle_to_dict(py, &b)
 }

@@ -2,47 +2,66 @@
 
 use crate::matrix::Matrix;
 
-/// Balassa RCA on an exports matrix (rows = countries, cols = products).
+/// Balassa (1965) RCA on an exports matrix (rows = countries, cols = products).
+///
+/// Non-finite or negative entries are treated as zero exports so a single
+/// malformed cell cannot poison world totals or shares; zero-export countries
+/// and unexported products produce zero rows/columns with no division by zero.
 pub fn rca(exports: &Matrix) -> Matrix {
     let (c, p) = (exports.rows, exports.cols);
-    let total: f64 = exports.data.iter().sum();
     let mut out = Matrix::zeros(c, p);
-    if total <= 0.0 {
+    if c == 0 || p == 0 {
         return out;
     }
-    let country_tot: Vec<f64> = (0..c).map(|i| exports.row(i).iter().sum()).collect();
+
+    let mut country_tot = vec![0.0; c];
     let mut product_tot = vec![0.0; p];
-    for i in 0..c {
+    for (i, ct_slot) in country_tot.iter_mut().enumerate() {
         let row = exports.row(i);
-        for (acc, &val) in product_tot.iter_mut().zip(row) {
-            *acc += val;
+        let mut row_sum = 0.0;
+        for (acc, &raw) in product_tot.iter_mut().zip(row) {
+            if raw.is_finite() && raw > 0.0 {
+                row_sum += raw;
+                *acc += raw;
+            }
         }
+        *ct_slot = row_sum;
     }
-    #[allow(clippy::needless_range_loop)] // i used as positional arg to out.set(i, ..) and exports.get(i, ..)
-    for i in 0..c {
-        let ct = country_tot[i];
+
+    let total: f64 = country_tot.iter().sum();
+    if !total.is_finite() || total <= 0.0 {
+        return out;
+    }
+
+    let product_share: Vec<f64> = product_tot.iter().map(|&pt| pt / total).collect();
+    for (i, &ct) in country_tot.iter().enumerate() {
         if ct <= 0.0 {
             continue;
         }
-        #[allow(clippy::needless_range_loop)] // j used as positional arg to out.set(i, j, ...)
-        for j in 0..p {
-            let den = product_tot[j] / total;
-            if den <= 0.0 {
+        let row = exports.row(i);
+        for (j, (&raw, &den)) in row.iter().zip(&product_share).enumerate() {
+            if den <= 0.0 || !raw.is_finite() || raw <= 0.0 {
                 continue;
             }
-            out.set(i, j, (exports.get(i, j) / ct) / den);
+            out.set(i, j, (raw / ct) / den);
         }
     }
     out
 }
 
-/// M_cp = 1.0 where rca >= threshold, else 0.0.
+/// M_cp = 1.0 where rca is finite and >= threshold, else 0.0.
+///
+/// Non-finite values (NaN, +Inf, -Inf) map to 0.0, matching the convention
+/// that undefined or singular RCA cells never indicate comparative advantage.
 pub fn binarize(rca: &Matrix, threshold: f64) -> Matrix {
-    let data = rca
-        .data
-        .iter()
-        .map(|&v| if v >= threshold { 1.0 } else { 0.0 })
-        .collect();
+    let data = if threshold.is_finite() {
+        rca.data
+            .iter()
+            .map(|&v| if v.is_finite() && v >= threshold { 1.0 } else { 0.0 })
+            .collect()
+    } else {
+        vec![0.0; rca.data.len()]
+    };
     Matrix::from_row_major(rca.rows, rca.cols, data)
 }
 
@@ -81,9 +100,73 @@ mod tests {
     }
 
     #[test]
-    fn binarize_threshold() {
-        let r = Matrix::from_row_major(1, 3, vec![0.99, 1.0, 2.5]);
+    fn rca_scale_invariance_and_accounting_identities() {
+        // Balassa RCA is homogeneous of degree 0 in export units and satisfies
+        // both weighted-average identities:
+        //   sum_p (X_p / X) RCA_cp = 1  for every exporting country c
+        //   sum_c (X_c / X) RCA_cp = 1  for every exported product p
+        let raw = vec![
+            120.0, 35.0, 0.0, 15.0,
+            40.0, 200.0, 80.0, 0.0,
+            10.0, 15.0, 300.0, 95.0,
+        ];
+        let ex = Matrix::from_row_major(3, 4, raw.clone());
+        let scaled = Matrix::from_row_major(3, 4, raw.iter().map(|&v| v * 1e6).collect());
+        let r1 = rca(&ex);
+        let r2 = rca(&scaled);
+        for (a, b) in r1.data.iter().zip(&r2.data) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-12);
+        }
+
+        let total: f64 = raw.iter().sum();
+        let country_tot: Vec<f64> = (0..3).map(|i| ex.row(i).iter().sum()).collect();
+        let product_tot: Vec<f64> = (0..4)
+            .map(|j| (0..3).map(|i| ex.get(i, j)).sum())
+            .collect();
+
+        for i in 0..3 {
+            let weighted: f64 = (0..4)
+                .map(|j| (product_tot[j] / total) * r1.get(i, j))
+                .sum();
+            assert_abs_diff_eq!(weighted, 1.0, epsilon = 1e-12);
+        }
+        for (j, &pt) in product_tot.iter().enumerate() {
+            assert!(pt > 0.0);
+            let weighted: f64 = (0..3)
+                .map(|i| (country_tot[i] / total) * r1.get(i, j))
+                .sum();
+            assert_abs_diff_eq!(weighted, 1.0, epsilon = 1e-12);
+        }
+    }
+
+    #[test]
+    fn rca_ignores_nan_inf_and_negative_without_poisoning() {
+        let ex = Matrix::from_row_major(2, 2, vec![10.0, f64::NAN, -5.0, 10.0]);
+        let r = rca(&ex);
+        assert!(r.data.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert_abs_diff_eq!(r.get(0, 0), 2.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(r.get(0, 1), 0.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(r.get(1, 0), 0.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(r.get(1, 1), 2.0, epsilon = 1e-12);
+
+        let ex_inf = Matrix::from_row_major(2, 2, vec![f64::INFINITY, 10.0, 10.0, 0.0]);
+        let r_inf = rca(&ex_inf);
+        assert!(r_inf.data.iter().all(|v| v.is_finite() && *v >= 0.0));
+        assert_abs_diff_eq!(r_inf.get(0, 1), 2.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(r_inf.get(1, 0), 2.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn binarize_threshold_and_non_finite() {
+        let r = Matrix::from_row_major(
+            1,
+            6,
+            vec![0.99, 1.0, 2.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY],
+        );
         let m = binarize(&r, 1.0);
-        assert_eq!(m.row(0), &[0.0, 1.0, 1.0]);
+        assert_eq!(m.row(0), &[0.0, 1.0, 1.0, 0.0, 0.0, 0.0]);
+
+        let m_nan_thresh = binarize(&r, f64::NAN);
+        assert_eq!(m_nan_thresh.row(0), &[0.0; 6]);
     }
 }

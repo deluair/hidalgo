@@ -1,6 +1,6 @@
-//! ECI and PCI from the binary specialization matrix M.
+//! ECI and PCI from the specialization matrix M.
 
-use crate::eig::second_eigenvector;
+use crate::eig::{second_eigenvector, second_eigenvector_with_init};
 use crate::matrix::Matrix;
 
 pub struct ComplexityResult {
@@ -16,49 +16,68 @@ pub struct ComplexityResult {
     pub eci_residual: f64,
     /// `||S v - mu v||` at the returned product-side eigenvector (see `eig`).
     pub pci_residual: f64,
+    /// Rayleigh-quotient estimate of `lambda2` on the country-side operator `S_c`.
+    pub eci_eigenvalue: f64,
+    /// Rayleigh-quotient estimate of `lambda2` on the product-side operator `S_p`.
+    pub pci_eigenvalue: f64,
 }
 
 /// Population standardization (ddof=0), matching NumPy `.std()`.
 fn zscore(v: &[f64]) -> Option<Vec<f64>> {
+    if v.is_empty() || !v.iter().all(|x| x.is_finite()) {
+        return None;
+    }
     let n = v.len() as f64;
     let mean = v.iter().sum::<f64>() / n;
     let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / n;
     let sd = var.sqrt();
-    if sd == 0.0 {
+    if !sd.is_finite() || sd == 0.0 {
         return None;
     }
     Some(v.iter().map(|x| (x - mean) / sd).collect())
 }
 
 fn corr(a: &[f64], b: &[f64]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 0.0;
+    }
     let n = a.len() as f64;
     let ma = a.iter().sum::<f64>() / n;
     let mb = b.iter().sum::<f64>() / n;
     let (mut cov, mut va, mut vb) = (0.0, 0.0, 0.0);
-    for i in 0..a.len() {
-        let (da, db) = (a[i] - ma, b[i] - mb);
+    for (&ai, &bi) in a.iter().zip(b) {
+        let (da, db) = (ai - ma, bi - mb);
         cov += da * db;
         va += da * da;
         vb += db * db;
     }
-    if va == 0.0 || vb == 0.0 {
+    if !va.is_finite() || !vb.is_finite() || va == 0.0 || vb == 0.0 {
         0.0
     } else {
         cov / (va.sqrt() * vb.sqrt())
     }
 }
 
-/// Compute ECI and PCI from the binary specialization matrix M.
-/// Returns None if fewer than 3 countries (or products) have positive degree,
-/// or if a standardization has zero variance.
+/// Compute ECI and PCI from a finite, non-negative specialization matrix M.
+///
+/// Returns `None` if `m` contains negative or non-finite values, if fewer than
+/// 3 countries or 3 products have positive degree, if the deflated reflections
+/// operator is null (rank-1 matrix with `lambda2 == 0`), or if standardization
+/// has zero variance.
 pub fn eci_pci(m: &Matrix, max_iters: usize, tol: f64) -> Option<ComplexityResult> {
+    if !tol.is_finite() || tol <= 0.0 {
+        return None;
+    }
+    if !m.data.iter().all(|&v| v.is_finite() && v >= 0.0) {
+        return None;
+    }
+
     let (c, p) = (m.rows, m.cols);
     let kc: Vec<f64> = (0..c).map(|i| m.row(i).iter().sum()).collect();
     let mut kp = vec![0.0; p];
     for i in 0..c {
-        let r = m.row(i);
-        for j in 0..p {
-            kp[j] += r[j];
+        for (acc, &val) in kp.iter_mut().zip(m.row(i)) {
+            *acc += val;
         }
     }
 
@@ -72,40 +91,49 @@ pub fn eci_pci(m: &Matrix, max_iters: usize, tol: f64) -> Option<ComplexityResul
     }
 
     let ck = kept_countries.len();
-    let mut mk = Matrix::zeros(ck, p);
-    for (ni, &oi) in kept_countries.iter().enumerate() {
-        mk.data[ni * p..(ni + 1) * p].copy_from_slice(m.row(oi));
-    }
+    let pk = kept_products.len();
     let kc_k: Vec<f64> = kept_countries.iter().map(|&i| kc[i]).collect();
+    let kp_pos: Vec<f64> = kept_products.iter().map(|&j| kp[j]).collect();
 
-    // ---- ECI (country side): Mtilde_c = Dc^-1 Mk Dp^-1 Mk^T ----
+    // Since M >= 0, dropped zero-degree rows/cols are identically zero and do
+    // not alter the positive degrees or reflections operators. Build the
+    // reduced (ck x pk) matrix once for both country and product solves.
+    let mut mkp = Matrix::zeros(ck, pk);
+    for (ni, &oi) in kept_countries.iter().enumerate() {
+        let src = m.row(oi);
+        for (nj, &oj) in kept_products.iter().enumerate() {
+            mkp.set(ni, nj, src[oj]);
+        }
+    }
+
+    // ---- ECI (country side): Mtilde_c = Dc^-1 Mkp Dp^-1 Mkp^T ----
     let eci_eig = second_eigenvector(
         ck,
         &kc_k,
-        &kp,
-        |x| mk.matvec(x),
-        |x| mk.matvec_transpose(x),
+        &kp_pos,
+        |x| mkp.matvec(x),
+        |x| mkp.matvec_transpose(x),
         max_iters,
         tol,
     );
     let mut eci = zscore(&eci_eig.raw)?;
-    if corr(&eci, &kc_k) < 0.0 {
-        for x in eci.iter_mut() {
-            *x = -*x;
-        }
-    }
 
-    // ---- PCI (product side): restrict to products with k_p > 0 ----
-    let pk = kept_products.len();
-    let mut mkp = Matrix::zeros(ck, pk);
-    for ni in 0..ck {
-        for (nj, &oj) in kept_products.iter().enumerate() {
-            mkp.set(ni, nj, mk.get(ni, oj));
-        }
-    }
-    let kp_pos: Vec<f64> = kept_products.iter().map(|&j| kp[j]).collect();
-    // Mtilde_p = Dp^-1 Mkp^T Dc^-1 Mkp ; A = Mkp^T : (ck)->(pk), A^T = Mkp : (pk)->(ck)
-    let pci_eig = second_eigenvector(
+    // ---- PCI (product side): Mtilde_p = Dp^-1 Mkp^T Dc^-1 Mkp ----
+    // Warm-start from the exact SVD dual vector w_p = D_p^-1/2 Mkp^T eci_raw
+    // (since S_c = X X^T and S_p = X^T X share the exact same non-zero spectrum
+    // and singular vectors), then independently verify ||S_p v - mu v|| < tol.
+    let pci_init: Option<Vec<f64>> = if eci_eig.eigenvalue > 0.0 {
+        let mt_raw = mkp.matvec_transpose(&eci_eig.raw);
+        let w_p: Vec<f64> = mt_raw
+            .iter()
+            .zip(&kp_pos)
+            .map(|(&v, &d)| v / d.sqrt())
+            .collect();
+        Some(w_p)
+    } else {
+        None
+    };
+    let pci_eig = second_eigenvector_with_init(
         pk,
         &kp_pos,
         &kc_k,
@@ -113,11 +141,49 @@ pub fn eci_pci(m: &Matrix, max_iters: usize, tol: f64) -> Option<ComplexityResul
         |x| mkp.matvec(x),
         max_iters,
         tol,
+        pci_init.as_deref(),
     );
     let mut pci = zscore(&pci_eig.raw)?;
-    if corr(&pci, &kp_pos) > 0.0 {
+
+    // ---- Atlas sign conventions with mutual-consistency tie-breakers ----
+    // Primary: ECI correlates positively with diversity, PCI negatively with ubiquity.
+    // Tie-breakers (only when a degree vector is constant, so correlation is 0):
+    // orient the tied side positively with its bipartite average on the other side.
+    let eci_div_corr = corr(&eci, &kc_k);
+    if eci_div_corr < 0.0 {
+        for x in eci.iter_mut() {
+            *x = -*x;
+        }
+    }
+    let pci_ubiq_corr = corr(&pci, &kp_pos);
+    if pci_ubiq_corr > 0.0 {
         for x in pci.iter_mut() {
             *x = -*x;
+        }
+    } else if pci_ubiq_corr == 0.0 {
+        let avg_exporter_eci: Vec<f64> = mkp
+            .matvec_transpose(&eci)
+            .iter()
+            .zip(&kp_pos)
+            .map(|(&s, &d)| s / d)
+            .collect();
+        if corr(&pci, &avg_exporter_eci) < 0.0 {
+            for x in pci.iter_mut() {
+                *x = -*x;
+            }
+        }
+    }
+    if eci_div_corr == 0.0 && pci_ubiq_corr != 0.0 {
+        let avg_product_pci: Vec<f64> = mkp
+            .matvec(&pci)
+            .iter()
+            .zip(&kc_k)
+            .map(|(&s, &d)| s / d)
+            .collect();
+        if corr(&eci, &avg_product_pci) < 0.0 {
+            for x in eci.iter_mut() {
+                *x = -*x;
+            }
         }
     }
 
@@ -132,12 +198,15 @@ pub fn eci_pci(m: &Matrix, max_iters: usize, tol: f64) -> Option<ComplexityResul
         pci_converged: pci_eig.converged,
         eci_residual: eci_eig.residual,
         pci_residual: pci_eig.residual,
+        eci_eigenvalue: eci_eig.eigenvalue,
+        pci_eigenvalue: pci_eig.eigenvalue,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use approx::assert_abs_diff_eq;
 
     fn spearman_sign(a: &[f64], b: &[f64]) -> f64 {
         let pa = rank(a);
@@ -149,6 +218,7 @@ mod tests {
         }
         1.0 - 6.0 * d2 / (n * (n * n - 1.0))
     }
+
     fn rank(x: &[f64]) -> Vec<f64> {
         let mut idx: Vec<usize> = (0..x.len()).collect();
         idx.sort_by(|&i, &j| x[i].partial_cmp(&x[j]).unwrap());
@@ -160,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn eci_orders_by_diversity_on_nested_matrix() {
+    fn eci_and_pci_order_and_standardize_on_nested_matrix() {
         // Perfectly nested: country i exports the first (i+1) products.
         let c = 6;
         let p = 6;
@@ -172,15 +242,171 @@ mod tests {
         }
         let m = Matrix::from_row_major(c, p, data);
         let res = eci_pci(&m, 20000, 1e-13).expect("defined");
-        let kc: Vec<f64> = res.diversity.clone();
-        assert!(spearman_sign(&res.eci, &kc) > 0.99, "eci should track diversity");
-        let mean: f64 = res.eci.iter().sum::<f64>() / res.eci.len() as f64;
-        assert!(mean.abs() < 1e-9);
+        assert!(res.eci_converged && res.pci_converged);
+        assert!(spearman_sign(&res.eci, &res.diversity) > 0.99, "eci should track diversity");
+        assert!(spearman_sign(&res.pci, &res.ubiquity) < -0.99, "pci should oppose ubiquity");
+
+        // Exact z-score properties (mean=0, ddof=0 std=1) on both sides
+        for vec in [&res.eci, &res.pci] {
+            let mean: f64 = vec.iter().sum::<f64>() / vec.len() as f64;
+            let sd = (vec.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / vec.len() as f64).sqrt();
+            assert_abs_diff_eq!(mean, 0.0, epsilon = 1e-12);
+            assert_abs_diff_eq!(sd, 1.0, epsilon = 1e-12);
+        }
+
+        // SVD spectral duality: lambda2(S_c) == lambda2(S_p)
+        assert_abs_diff_eq!(res.eci_eigenvalue, res.pci_eigenvalue, epsilon = 1e-13);
+        // Exact duality relation: PCI is positively collinear with D_p^-1 M^T ECI
+        let avg_exp_eci: Vec<f64> = m
+            .matvec_transpose(&res.eci)
+            .iter()
+            .zip(&res.ubiquity)
+            .map(|(&s, &k)| s / k)
+            .collect();
+        assert_abs_diff_eq!(corr(&res.pci, &avg_exp_eci), 1.0, epsilon = 1e-12);
     }
 
     #[test]
-    fn undefined_when_fewer_than_three_diversified() {
-        let m = Matrix::from_row_major(3, 2, vec![1., 1., 0., 0., 0., 0.]);
-        assert!(eci_pci(&m, 1000, 1e-12).is_none());
+    fn analytical_two_block_paired_matrix_exact_values() {
+        // Countries 0,1 export {0,1,2} (k_c=3); countries 2,3 export {0,3} (k_c=2).
+        // Exact second eigenvector of Mtilde_c is proportional to [+1, +1, -1, -1]
+        // (wait: weighted by D_c so sum_c k_c raw_c = 0 => 3*a + 3*a + 2*b + 2*b = 0 => b = -3/2 a).
+        // After z-scoring (ddof=0), [+1, +1, -1, -1] identically!
+        let m = Matrix::from_row_major(
+            4,
+            4,
+            vec![
+                1., 1., 1., 0.,
+                1., 1., 1., 0.,
+                1., 0., 0., 1.,
+                1., 0., 0., 1.,
+            ],
+        );
+        let res = eci_pci(&m, 10_000, 1e-13).expect("defined");
+        assert!(res.eci_converged && res.pci_converged);
+        assert_abs_diff_eq!(res.eci_eigenvalue, 7.0 / 12.0, epsilon = 1e-13);
+        assert_abs_diff_eq!(res.pci_eigenvalue, 7.0 / 12.0, epsilon = 1e-13);
+        assert_abs_diff_eq!(res.eci[0], 1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(res.eci[1], 1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(res.eci[2], -1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(res.eci[3], -1.0, epsilon = 1e-12);
+    }
+
+    #[test]
+    fn zero_rows_and_cols_embedded_leave_results_identical() {
+        let base = Matrix::from_row_major(
+            4,
+            4,
+            vec![
+                1., 1., 1., 0.,
+                1., 1., 0., 0.,
+                1., 0., 0., 1.,
+                0., 0., 1., 1.,
+            ],
+        );
+        // Embed zero country at row 1 and zero product at col 2
+        let padded = Matrix::from_row_major(
+            5,
+            5,
+            vec![
+                1., 1., 0., 1., 0.,
+                0., 0., 0., 0., 0.,
+                1., 1., 0., 0., 0.,
+                1., 0., 0., 0., 1.,
+                0., 0., 0., 1., 1.,
+            ],
+        );
+        let r_base = eci_pci(&base, 20_000, 1e-13).expect("base defined");
+        let r_pad = eci_pci(&padded, 20_000, 1e-13).expect("padded defined");
+        assert_eq!(r_pad.kept_countries, vec![0, 2, 3, 4]);
+        assert_eq!(r_pad.kept_products, vec![0, 1, 3, 4]);
+        assert_eq!(r_pad.ubiquity, vec![3.0, 2.0, 0.0, 2.0, 2.0]);
+        for (a, b) in r_base.eci.iter().zip(&r_pad.eci) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-11);
+        }
+        for (a, b) in r_base.pci.iter().zip(&r_pad.pci) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-11);
+        }
+    }
+
+    #[test]
+    fn uniform_ubiquity_tie_breaker_keeps_pci_consistent_with_eci() {
+        // Countries 0,1 have diversity 4; countries 2,3 have diversity 2.
+        // All 6 products have identical ubiquity 2 -> corr(pci, kp) == 0.
+        // True lambda2 = 0.625 separates {0,1} from {2,3}; products {0,1,2} are
+        // exported exclusively by high-ECI countries {0,1}, while product 5 is
+        // exported exclusively by low-ECI countries {2,3}.
+        let m = Matrix::from_row_major(
+            4,
+            6,
+            vec![
+                1., 1., 1., 1., 0., 0.,
+                1., 1., 1., 0., 1., 0.,
+                0., 0., 0., 1., 0., 1.,
+                0., 0., 0., 0., 1., 1.,
+            ],
+        );
+        let res = eci_pci(&m, 20_000, 1e-13).expect("defined");
+        assert!(res.eci_converged && res.pci_converged);
+        assert_abs_diff_eq!(res.eci_eigenvalue, 0.625, epsilon = 1e-13);
+        assert!(res.eci[0] > 0.0 && res.eci[1] > 0.0);
+        assert!(res.eci[2] < 0.0 && res.eci[3] < 0.0);
+        assert!(res.pci[0] > 0.0 && res.pci[1] > 0.0 && res.pci[2] > 0.0);
+        assert!(res.pci[5] < 0.0);
+    }
+
+    #[test]
+    fn permutation_invariance_of_eci_and_pci() {
+        let m = Matrix::from_row_major(
+            5,
+            5,
+            vec![
+                1., 1., 1., 1., 0.,
+                1., 1., 1., 0., 0.,
+                1., 1., 0., 0., 1.,
+                1., 0., 0., 1., 1.,
+                0., 0., 1., 0., 1.,
+            ],
+        );
+        let row_perm = [3, 0, 4, 1, 2];
+        let col_perm = [2, 4, 0, 3, 1];
+        let mut perm_data = vec![0.0; 25];
+        for (ni, &oi) in row_perm.iter().enumerate() {
+            for (nj, &oj) in col_perm.iter().enumerate() {
+                perm_data[ni * 5 + nj] = m.get(oi, oj);
+            }
+        }
+        let mp = Matrix::from_row_major(5, 5, perm_data);
+        let r1 = eci_pci(&m, 20_000, 1e-14).expect("r1");
+        let r2 = eci_pci(&mp, 20_000, 1e-14).expect("r2");
+        for (ni, &oi) in row_perm.iter().enumerate() {
+            assert_abs_diff_eq!(r2.eci[ni], r1.eci[oi], epsilon = 1e-11);
+        }
+        for (nj, &oj) in col_perm.iter().enumerate() {
+            assert_abs_diff_eq!(r2.pci[nj], r1.pci[oj], epsilon = 1e-11);
+        }
+    }
+
+    #[test]
+    fn undefined_cases_return_none() {
+        // Fewer than 3 diversified countries
+        let m1 = Matrix::from_row_major(3, 3, vec![1., 1., 1., 0., 0., 0., 0., 0., 0.]);
+        assert!(eci_pci(&m1, 1000, 1e-12).is_none());
+
+        // Fewer than 3 exported products
+        let m2 = Matrix::from_row_major(4, 3, vec![1., 1., 0., 1., 0., 0., 0., 1., 0., 1., 1., 0.]);
+        assert!(eci_pci(&m2, 1000, 1e-12).is_none());
+
+        // Rank-1 all-ones matrix (lambda2 == 0)
+        let m3 = Matrix::from_row_major(4, 4, vec![1.0; 16]);
+        assert!(eci_pci(&m3, 1000, 1e-12).is_none());
+
+        // Negative or NaN entries rejected
+        let mut neg = vec![1.0; 16];
+        neg[0] = -1.0;
+        assert!(eci_pci(&Matrix::from_row_major(4, 4, neg), 1000, 1e-12).is_none());
+        let mut nan = vec![1.0; 16];
+        nan[3] = f64::NAN;
+        assert!(eci_pci(&Matrix::from_row_major(4, 4, nan), 1000, 1e-12).is_none());
     }
 }

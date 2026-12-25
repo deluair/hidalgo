@@ -2,7 +2,13 @@
 TradeWeave's complexity ingestion uses today. Run from the project venv with the
 TradeWeave parquet available (set HIDALGO_TRADEWEAVE_DATA or default
 ~/tradeweave/data/parquet)."""
-import time, os, pathlib, numpy as np, duckdb, hidalgo
+import os
+import pathlib
+import time
+
+import duckdb
+import hidalgo
+import numpy as np
 
 dd = pathlib.Path(os.environ.get("HIDALGO_TRADEWEAVE_DATA",
                                  str(pathlib.Path.home() / "tradeweave" / "data" / "parquet")))

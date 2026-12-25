@@ -1,5 +1,5 @@
-import numpy as np
 import hidalgo
+import numpy as np
 
 
 def test_nested_matrix_bundle():

@@ -4,8 +4,6 @@ Fast economic-complexity kernels (ECI, PCI, product proximity, density) written 
 
 Counts and timings marked (2026-09-07) were re-measured on that date against the TradeWeave parquet on the author's laptop. Where an earlier recorded figure did not reproduce, this document reports the new measurement and says so.
 
-**Provenance note on this revision.** This document describes the eigenvector solver as it exists on `fix/eci-numpy-parity` (PR #2), which drops an unnecessary spectral shift and changes the convergence test from a step-size check to an eigenvalue-residual check. As of 2026-09-07 that branch is an open PR and has not merged into this one, so the code in `crates/hidalgo-core/src/eig.rs` on *this* branch does not yet match the description below; the benchmark and correctness numbers here were measured directly against PR #2's branch, not this one. This README will be correct once PR #2 merges, and should be treated as describing target/post-merge behavior until then.
-
 If you are an economist and not a programmer: think of this as a very fast research assistant for one specific job. You hand it a country-by-product export table, and it hands back the standard complexity toolkit: revealed comparative advantage (RCA), the binary specialization matrix, the Economic Complexity Index (ECI), the Product Complexity Index (PCI), product proximity, and density. You keep working in Python, exactly as before. The commands you type look the same; only the machinery behind them changed, the way a Stata command would feel identical if its internals were rewritten in a faster language.
 
 ## What this is and the problem it solves
@@ -41,20 +39,20 @@ There are three entry points, depending on how far along your data already is:
 
 The full Hidalgo-Hausmann bundle, in economist terms:
 
-1. **RCA (Balassa index).** A country's share of a product in its export basket, divided by that product's share of world trade. Countries with zero exports and products nobody exports are handled explicitly (no division-by-zero surprises); the behavior matches TradeWeave's Python reference function.
-2. **Binary specialization matrix M.** Entry is 1 where RCA >= threshold (default 1.0), else 0: "does this country meaningfully export this product?"
+1. **RCA (Balassa, 1965).** A country's share of a product in its export basket, divided by that product's share of world trade. Countries with zero exports and products nobody exports produce zero rows/columns with no division-by-zero surprises; the Python entry points validate that gross exports are finite and non-negative.
+2. **Binary specialization matrix M.** Entry is 1 where RCA is finite and `>= threshold` (default 1.0), else 0 (`NaN` and `±Inf` map to 0): "does this country meaningfully export this product?" `bundle_from_m` validates that `M` contains only binary `0/1` values.
 3. **Diversity and ubiquity.** Row and column sums of M: how many products a country exports competitively, and how many countries export a given product.
-4. **ECI and PCI.** The second eigenvector of the country-side and product-side "reflections" matrices, standardized to mean 0 and standard deviation 1 (a z-score). Sign conventions follow the Atlas of Economic Complexity: ECI is oriented to correlate positively with diversity, PCI to correlate negatively with ubiquity (complex products are made in few places). Negative PCI values are preserved, never filtered.
-5. **Product proximity.** The Hidalgo et al. (2007) measure behind the product space: for each pair of products, the conditional probability of co-export, computed as the co-export count divided by the larger of the two products' ubiquities. Symmetric, with 1s on the diagonal (for any product at least one country exports; a product nobody exports gets a zero row and a zero diagonal).
-6. **Density.** For each country-product pair, how close a country's current export basket sits to a product it does not yet export: the proximity-weighted share of that product's neighborhood the country already occupies.
+4. **ECI and PCI (Hidalgo & Hausmann, 2009; Hausmann et al., 2014).** The second eigenvector of the country-side and product-side "reflections" matrices, standardized to mean 0 and population standard deviation 1 (`ddof=0`, matching NumPy `.std()`). Sign conventions follow the Atlas of Economic Complexity: ECI is oriented to correlate positively with diversity, PCI to correlate negatively with ubiquity (complex products are made in few places), with a mutual-consistency tie-breaker (`corr(pci, avg_exporter_eci) >= 0` / `corr(eci, avg_product_pci) >= 0`) if a degree vector is constant. Negative PCI values are preserved, never filtered.
+5. **Product proximity (Hidalgo et al., 2007).** For each pair of products, the minimum of the two conditional probabilities of co-export, computed as the co-export count divided by the larger of the two products' ubiquities. Symmetric and bounded in `[0, 1]`, with 1s on the diagonal for active products (a product nobody exports gets a zero row, zero column, and zero diagonal).
+6. **Density.** For each country-product pair, how close a country's current export basket sits to a product: the proximity-weighted share of that product's neighborhood the country already occupies, bounded in `[0, 1]`.
 
-House rules encoded in the math: countries with zero diversity are dropped before the eigenvector step; if fewer than 3 diversified countries remain (and symmetrically for products), complexity is undefined for that input and the library raises an error saying so rather than returning nonsense. Products with zero ubiquity are excluded from PCI. Ubiquity is computed over all countries before any filtering, matching the Python reference.
+House rules encoded in the math: countries with zero diversity are dropped before the eigenvector step; if fewer than 3 diversified countries remain (and symmetrically for products), or if the matrix is rank-1 (`lambda2 == 0`, e.g. every country exports every product), complexity is undefined for that input and the library raises a `ValueError` rather than returning nonsense. Products with zero ubiquity are excluded from PCI. Ubiquity is computed over all countries before any filtering, matching the Python reference.
 
 ### What comes out
 
-A Python dictionary (a labeled container, like a folder of named result tables) of NumPy arrays:
+A Python dictionary (typed as `BundleResult` in `python/hidalgo/__init__.pyi`) of NumPy arrays and solver diagnostics:
 
-`eci`, `pci`, `diversity`, `ubiquity`, `proximity` (product x product), `density` (country x product), plus `kept_countries` and `kept_products` (the row and column positions that survived filtering, so you can map results back to your own country and product labels), and `eci_converged` / `pci_converged` flags confirming the solver finished properly.
+`eci`, `pci`, `diversity`, `ubiquity`, `proximity` (product x product), `density` (country x product), `kept_countries` and `kept_products` (the row and column positions that survived filtering, so you can map results back to your own country and product labels), plus `eci_converged` / `pci_converged`, `eci_residual` / `pci_residual` (`||S v - mu v||`), and `eci_eigenvalue` / `pci_eigenvalue` (Rayleigh-quotient estimates of `lambda2`).
 
 One matrix per call, one year per matrix. Looping over years is the caller's job, same as the Python scripts it replaces.
 
@@ -70,10 +68,11 @@ An eigenvector, for this purpose, is a special weighting of countries (or produc
 Where `hidalgo` differs from the NumPy reference is purely in *how* it finds that second eigenvector:
 
 - **Power iteration** instead of full decomposition. Multiply a trial vector by the matrix, rescale, repeat; the vector converges to the dominant eigenvector. This is the cheap classical workhorse, needing only matrix-times-vector products.
-- **Deflation** to reach the *second* eigenvector. The first eigenvector is known in closed form, so it is projected out of the trial vector at every step, leaving the second as the dominant survivor. This subtraction is only mathematically legitimate on a symmetric matrix (where eigenvectors are orthogonal), so the solver first applies a similarity transform that turns the reflections matrix into an equivalent symmetric one, solves there, and transforms back. The full derivation is written out in `docs/superpowers/plans/2026-06-02-hidalgo.md` (that plan document predates a later fix, described next, and still shows the original, superseded shifted formulation).
+- **Deflation and initialization.** The first eigenvector `w1 = normalize(sqrt(d))` is known in closed form, so it is projected out via two-pass Gram-Schmidt (Kahan-Parlett re-orthogonalization) on the symmetric similar operator `S = D^-1/2 A D_other^-1 A^T D^-1/2`, leaving the second eigenvector as the dominant survivor. The starting vector is generated deterministically from SplitMix64 (avoiding high-symmetry initializations like `[1, -1, 1, -1, ...]` that can be orthogonal to the true second eigenvector on paired or block-symmetric trade graphs), and null-space collapse (`lambda2 == 0` on rank-1 matrices) is detected before the residual check with a second deterministic seed fallback.
+- **SVD duality warm-start for PCI.** Because `S_c = X X^T` and `S_p = X^T X` share the exact same non-zero spectrum and singular vectors, the product-side solve is warm-started from `D_p^-1/2 M^T eci_raw` and then independently verified against `||S_p v - mu v|| < tol`. This enforces exact ECI-PCI singular subspace consistency and typically verifies PCI in 0-2 iterations.
 - **No shift.** The symmetric similar operator `S = X Xᵀ` (with `X = D^-1/2 A D_other^-1/2`) is positive semi-definite, so its whole spectrum already lies in `[0, 1]` and nothing pushes an eigenvalue negative. Plain power iteration deflated against the known top eigenvector therefore already converges to the second eigenvector, at a rate set by `lambda3 / lambda2`. An earlier version of the solver shifted the iteration to `S + I` to defend against negative eigenvalues that this matrix cannot produce; the shift only slowed convergence, changing the rate to `(1 + lambda3) / (1 + lambda2)`, a ratio strictly closer to 1. Removing it was a bug fix, not a tuning choice: on TradeWeave's 2024 country matrix it cut the iteration count roughly 5x.
 - **Stopping on the eigenvalue residual**, not the step between iterates. The step between successive unit vectors understates the true angular error by a factor that grows with the convergence rate, so a step-size stopping rule can declare convergence well before the eigenvector direction has actually settled; on the 2024 TradeWeave country matrix this amplification was large enough to transpose the rank of one adjacent pair of countries against NumPy's full eigendecomposition. The solver instead stops when `||S v - mu v||` (the Rayleigh-quotient residual) drops below `tol`, which by the Davis-Kahan bound controls the angular error directly. See `crates/hidalgo-core/src/eig.rs` module docs for the full argument and the worked numbers.
-- **Matrix-free.** The roughly 6,000 x 6,000 product reflections matrix is never built in memory at all. Applying it to a vector is decomposed into two multiplications with the thin country x product matrix M plus elementwise rescalings.
+- **Matrix-free.** The roughly 6,000 x 6,000 product reflections matrix is never built in memory at all. Applying it to a vector is decomposed into two multiplications with the reduced active-country x active-product matrix `Mkp` plus elementwise rescalings. The PyO3 bindings release the GIL (`py.detach`) during Rust execution.
 
 The payoff: cost proportional to (iterations x matrix size squared) instead of (matrix size cubed), and in practice the iteration converges in tens of rounds. Because downstream everything is z-scored and ranked, only the eigenvector's direction matters, so the result is the same ranking `np.linalg.eig` produces. That equivalence is not assumed; it is tested (next two sections). A full dense eigensolver (a hand-written Jacobi routine) also exists in the repo, but only inside test code, as an independent oracle to check the fast solver against.
 
@@ -97,7 +96,7 @@ The payoff: cost proportional to (iterations x matrix size squared) instead of (
 
 **Input.** Year 2024, 226 countries by 6,266 products.
 
-**Code measured.** `fix/eci-numpy-parity` (PR #2) checked out into its own worktree: the eigenvector solver with the spectral shift removed and the eigenvalue-residual stopping rule (see "The algorithms, honestly stated" above). Not the code on this branch until PR #2 merges.
+**Code measured (2026-09-07).** The unshifted residual-stopping solver from `fix/eci-numpy-parity` (PR #2, since merged into `main`).
 
 **Result, three consecutive runs on 2026-09-07:**
 
@@ -119,11 +118,11 @@ To reproduce: `python tests/bench_compare.py` from the project environment, with
 
 Speed without verified correctness would be worthless for research. The test suite (`pytest tests/`) gates every change with three layers:
 
-1. **Algorithm proof, provenance-independent.** On the same input matrix, hidalgo must agree with NumPy's full `np.linalg.eig`. The assertion threshold is Spearman rank correlation > 0.9999999 for both ECI and PCI. This is the layer that proves the fast solver finds the same eigenvector as the textbook method, regardless of how anyone's published files were built.
+1. **Algorithm proof, provenance-independent.** On the same input matrix, hidalgo must agree with NumPy's full `np.linalg.eig` / `np.linalg.eigh`. On TradeWeave's 2024 parquet (`tests/test_parity.py`) the assertion threshold is Spearman rank correlation > 0.9999999 for both ECI and PCI. Independently of external data, `tests/test_invariants.py` checks dense `np.linalg.eigh` parity (z-scores to `1e-9`, `lambda2` to `1e-12`), Balassa weighted-average conservation identities, scale and permutation invariance, zero-row/zero-column embedding, memory layouts (Fortran/strided), proximity/density bounds, and `ValueError` validation guards.
 2. **Deployed parity.** hidalgo must reproduce TradeWeave's published `eci_rankings` / `pci_rankings` ordering on the HS92 core catalog (Spearman > 0.99999), and its proximity must match the published `product_proximity` values to better than 1e-3. This is the layer that shows it can drop into the live pipeline without changing published results. (Core universe only, for the hybrid-PCI reason explained above.)
-3. **Rust-side unit tests.** Hand-checked small examples for RCA edge cases, binarization, proximity, and density, plus an independent dense eigensolver (cyclic Jacobi) used as an oracle: on small matrices, the fast solver and the brute-force solver must agree on the second eigenvector's direction.
+3. **Rust-side unit tests.** 29 tests in `hidalgo-core` covering empty-dimension `Matrix`, Balassa RCA scale invariance and accounting identities, `NaN`/`Inf`/negative sanitization, paired/block-symmetric and disconnected bipartite graphs, rank-1 null-space non-convergence, ECI-PCI SVD duality, uniform-ubiquity sign tie-breaking, proximity symmetry/bounds, density monotonicity, and cyclic-Jacobi oracle parity.
 
-**Suite status on 2026-09-07, measured against `fix/eci-numpy-parity` (PR #2): 5 passed, 0 failed.** Measured values from that run, on year 2024 of the TradeWeave parquet:
+**TradeWeave parquet parity (2026-09-07, year 2024, 5 passed, 0 failed):**
 
 | Check | Measured | Threshold | Result |
 |---|---|---|---|
@@ -133,9 +132,9 @@ Speed without verified correctness would be worthless for research. The test sui
 | Deployed: PCI vs published, n=4,762 | Spearman 0.99999999 | > 0.99999 | passes |
 | Deployed: proximity, 3,005,162 pairs | max abs diff 5.00e-05 | < 1e-3 | passes |
 
-**The formerly open issue, now closed.** Earlier revisions of this README recorded `test_algorithm_matches_numpy_eig` failing: hidalgo's ECI correlated with the NumPy full-eigendecomposition ECI at only 0.9999989604, just under the test's 0.9999999 bar, and the PCI half of the same test never ran because the ECI assertion aborted first. The cause was a bug in the eigenvector solver, not in the input data or an unresolved numerical edge case: the iteration shifted to `(S + I)` to guard against negative eigenvalues that `S` cannot have (it is positive semi-definite by construction), and it stopped on the step between iterates rather than on the eigenvalue residual, a test that understates the true angular error. Fixing both (PR #2, `fix/eci-numpy-parity`) took ECI-vs-NumPy Spearman from 0.9999989604 to exactly 1.0, and PCI, now reached, also lands at exactly 1.0. See "The algorithms, honestly stated" above and `crates/hidalgo-core/src/eig.rs` for the full argument. As of 2026-09-07, PR #2 has not yet merged; until it does, the algorithm-proof layer on this branch's own code still fails as described in PR #2, and this section describes the post-merge state.
+**Historical bug note.** Prior to PR #2 (`fix/eci-numpy-parity`, merged into `main`), `test_algorithm_matches_numpy_eig` failed at ECI Spearman 0.9999989604 because the solver shifted to `(S + I)` and stopped on iterate step size rather than eigenvalue residual. Both were fixed in PR #2. A subsequent adversarial review (2026-12-24) caught and fixed four additional numerical/API edge cases: (a) `[1, -1, 1, -1, ...]` initialization collapsing to wrong eigenspaces on paired/block-symmetric graphs (fixed with SplitMix64 init + Kahan-Parlett two-pass deflation), (b) unreachable `lambda2 == 0` guard causing rank-1 matrices to claim `converged=True` on arbitrary seed values, (c) single `NaN`/negative export poisoning and `+Inf` RCA binarizing to 1, and (d) empty-column `matvec` panic plus missing binary validation on `bundle_from_m`.
 
-The parity tests require the TradeWeave parquet data locally and skip themselves cleanly if it is absent. The pure-Python smoke tests need no external data, are unaffected by the solver fix, and pass (2 passed, 2026-09-07).
+The parity tests in `tests/test_parity.py` require the TradeWeave parquet data locally and skip cleanly when it is absent. The full local verification gate (`bash scripts/verify.sh`) runs hygiene checks, `cargo test --workspace` (29 passed), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), and `pytest tests/` (8 data-independent tests passed; 3 TradeWeave parquet tests run when data is present).
 
 ## Installing and using it
 
@@ -169,13 +168,13 @@ out["eci"], out["pci"], out["proximity"], out["density"]
 out["kept_countries"], out["kept_products"]  # indices mapping back to your rows/cols
 ```
 
-`bundle_from_exports(exports, ...)` computes RCA for you first; `bundle_from_m(m, ...)` takes a pre-binarized matrix; `rca(exports)` returns just the RCA matrix. The package exports exactly these four names (`python/hidalgo/__init__.py`). Every bundle function accepts `max_iters` (default 100000) and `tol` (default 1e-12) for the eigenvector iteration; `bundle_from_exports` and `bundle_from_rca` also accept `threshold` (default 1.0), while `bundle_from_m` does not, because its input is already binary. Defaults verified against `crates/hidalgo-py/src/lib.rs` and `python/hidalgo/__init__.pyi` (2026-09-07). All three raise a `ValueError` ("complexity undefined for input") when fewer than 3 diversified countries or 3 exported products remain, or when the eigenvector is constant (zero variance).
+`bundle_from_exports(exports, ...)` computes RCA for you first; `bundle_from_m(m, ...)` takes a pre-binarized `0/1` matrix; `rca(exports)` returns just the RCA matrix. The package exports exactly these four names (`python/hidalgo/__init__.py`). Every bundle function accepts `max_iters` (default 100000) and `tol` (default 1e-12, must be finite and positive) for the eigenvector iteration; `bundle_from_exports` and `bundle_from_rca` also accept `threshold` (default 1.0, must be finite), while `bundle_from_m` does not, because its input is already binary. All three raise a `ValueError` ("complexity undefined for input") when fewer than 3 diversified countries or 3 exported products remain, when the matrix is rank-1 (`lambda2 == 0`), or when the eigenvector is constant (zero variance), and raise `ValueError` on invalid inputs (negative/non-finite exports, non-binary `M`, non-positive/non-finite `tol`, or non-finite `threshold`).
 
-To run the test suite and benchmark:
+To run the full local verification gate (hygiene, `cargo test`, `cargo clippy -D warnings`, and `pytest`) or benchmark:
 
 ```bash
 uv pip install scipy pandas duckdb pytest
-pytest tests/
+bash scripts/verify.sh
 python tests/bench_compare.py   # needs the TradeWeave parquet, see Performance
 ```
 
@@ -184,25 +183,29 @@ python tests/bench_compare.py   # needs the TradeWeave parquet, see Performance
 ```
 hidalgo/
   Cargo.toml                    # Rust workspace manifest (lists the two crates)
+  LICENSE                       # MIT License
   rust-toolchain.toml           # pins the stable Rust compiler channel
   pyproject.toml                # Python packaging: maturin build backend, deps
+  scripts/
+    verify.sh                   # executable local-CI gate (hygiene, cargo test/clippy, pytest)
   crates/
     hidalgo-core/               # the math, pure Rust, no Python anywhere
       src/matrix.rs             #   dense matrix type + parallel matrix-vector kernels
-      src/rca.rs                #   Balassa RCA and binarization to M
-      src/eig.rs                #   matrix-free deflated power iteration, no shift, stops on eigenvalue residual
-      src/complexity.rs         #   ECI/PCI: eigenvector -> z-score -> sign rule
+      src/rca.rs                #   Balassa RCA and finite-threshold binarization to M
+      src/eig.rs                #   matrix-free deflated power iteration (SplitMix64 init, residual stop)
+      src/complexity.rs         #   ECI/PCI: SVD warm-start -> z-score -> Atlas sign rules
       src/proximity.rs          #   product proximity and density
       src/testutil.rs           #   test-only Jacobi eigensolver (the oracle)
       src/lib.rs                #   bundle entry points tying the pipeline together
     hidalgo-py/                 # the Python bridge (PyO3), builds to hidalgo._hidalgo
-      src/lib.rs                #   NumPy arrays in, dict of NumPy arrays out
+      src/lib.rs                #   validated NumPy arrays in, GIL-released compute, dict out
   python/hidalgo/               # the Python package a user imports
     __init__.py                 #   friendly names for the bridge functions
-    __init__.pyi                #   type stubs (editor autocomplete/signatures)
+    __init__.pyi                #   type stubs (BundleResult TypedDict + signatures)
   tests/
     test_smoke.py               # quick no-data sanity checks
-    test_parity.py              # the correctness gate vs NumPy and TradeWeave parquet
+    test_invariants.py          # data-independent NumPy parity & mathematical invariant suite
+    test_parity.py              # TradeWeave parquet parity gate vs NumPy and published rankings
     bench_compare.py            # the wall-clock benchmark script
     conftest.py                 # locates the TradeWeave parquet tree, skips if absent
   docs/superpowers/
@@ -212,13 +215,13 @@ hidalgo/
 
 ## Status and roadmap
 
-Status, from repo evidence as of 2026-09-07:
+Status, verified on `main` (2026-12-24):
 
-- Version 0.1.0 in all three manifests (`crates/hidalgo-core/Cargo.toml`, `crates/hidalgo-py/Cargo.toml`, `pyproject.toml`). MIT is declared in the workspace manifest, but there is still no standalone LICENSE file in the repository, which for a public repo is a gap worth closing.
-- All eight Rust source files named in the design spec exist, the compiled extension is built and importable, and the smoke tests pass.
-- `test_algorithm_matches_numpy_eig`, described under Correctness, previously failed at Spearman 0.9999989604 against a 0.9999999 bar. The diagnosed cause (an unnecessary spectral shift plus a step-size stopping rule) is fixed on `fix/eci-numpy-parity` (PR #2), which as of 2026-09-07 has not yet merged into this branch.
+- Version 0.1.0 in all three manifests (`crates/hidalgo-core/Cargo.toml`, `crates/hidalgo-py/Cargo.toml`, `pyproject.toml`), licensed under MIT (`LICENSE`).
+- All eight Rust source files exist, `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly, `cargo test --workspace` passes (29 tests), and `pytest tests/` passes all 8 data-independent tests (3 parquet-gated parity tests skip when TradeWeave parquet is absent).
+- The unshifted residual-stopping solver (`fix/eci-numpy-parity`, PR #2) and PyO3/numpy 0.29 upgrade (PR #3) are merged on `main`, along with the 2026-12-24 numerical hardening (SplitMix64 init, Kahan-Parlett deflation, rank-1 null-space detection, SVD PCI warm-start, and strict input validation).
 - Distribution is local-only by design: v1 explicitly does not publish to PyPI or crates.io. Consumers install with `maturin develop` or a locally built wheel.
-- The core crate has exactly one runtime dependency, `rayon` 1.10 (`crates/hidalgo-core/Cargo.toml`); `approx` and `rand` are dev-dependencies only. Python requires 3.9 or newer and NumPy 1.24 or newer (`pyproject.toml`).
+- The core crate has one runtime dependency (`rayon` 1.10) and one dev-dependency (`approx` 0.5). Python requires 3.9 or newer and NumPy 1.24 or newer (`pyproject.toml`).
 
 Declared v1 non-goals (from the design spec): no command-line binary, no internal multi-year loop, no streaming or incremental updates, no GPU, no hand-rolled SIMD, no services/green/EBOPS-specific variants (callers pass whatever country x product matrix they like).
 
@@ -259,8 +262,15 @@ Roadmap, per the implementation plan's final task: wire `hidalgo` into TradeWeav
 - **Wheel**: Python's binary package format; `maturin build --release` produces one so the compiled library can be installed elsewhere without recompiling.
 - **z-score**: standardizing a variable by subtracting its mean and dividing by its standard deviation; both ECI and PCI are reported as z-scores.
 
+## References
+
+- Balassa, B. (1965). Trade Liberalisation and "Revealed" Comparative Advantage. *The Manchester School*, 33(2), 99–123.
+- Hidalgo, C. A., Klinger, B., Barabási, A.-L., & Hausmann, R. (2007). The Product Space Conditions the Development of Nations. *Science*, 317(5837), 482–487.
+- Hidalgo, C. A., & Hausmann, R. (2009). The building blocks of economic complexity. *PNAS*, 106(26), 10570–10575.
+- Hausmann, R., Hidalgo, C. A., Bustos, S., Coscia, M., Simoes, A., & Yildirim, M. A. (2014). *The Atlas of Economic Complexity: Mapping Paths to Prosperity*. MIT Press.
+
 ## Author and license
 
 Written and maintained by Md Deluair Hossen, PhD, an international trade economist, as the computational kernel behind the TradeWeave trade-analytics platform.
 
-MIT, declared in the workspace `Cargo.toml`. There is no standalone LICENSE file in the repository yet.
+MIT License; see [`LICENSE`](LICENSE).

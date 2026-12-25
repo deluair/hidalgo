@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Executable local-CI verification gate for deluair/hidalgo.
+# Runs hygiene checks, Rust unit tests, Clippy (-D warnings), and Python tests.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+echo "==> [1/4] Repository hygiene & workflow cost guard"
+if git ls-files --cached --others --exclude-standard | grep -q '^\.github/workflows/'; then
+  if grep -rnE '^\s*(push|pull_request|schedule|merge_group):' .github/workflows/ 2>/dev/null; then
+    echo "FAIL: billable automatic GitHub Actions trigger found in .github/workflows/" >&2
+    exit 1
+  fi
+fi
+
+# Scan tracked and untracked non-ignored files (excluding this script itself)
+# for personal paths, personal emails, or secrets.
+CHECK_FILES=()
+while IFS= read -r f; do
+  [ -f "$f" ] && [ "$f" != "scripts/verify.sh" ] && CHECK_FILES+=("$f")
+done < <(git ls-files --cached --others --exclude-standard)
+
+if [ ${#CHECK_FILES[@]} -gt 0 ]; then
+  if grep -nE '(/Users/|/home/|@gmail\.com|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,})' "${CHECK_FILES[@]}"; then
+    echo "FAIL: hygiene violation (personal path, email, or secret pattern) in repository files" >&2
+    exit 1
+  fi
+fi
+echo "    hygiene: PASS"
+
+echo "==> [2/4] Rust unit tests (cargo test --workspace)"
+cargo test --workspace
+
+echo "==> [3/4] Rust lints (cargo clippy --workspace --all-targets -- -D warnings)"
+cargo clippy --workspace --all-targets -- -D warnings
+
+echo "==> [4/4] Python test suite (pytest tests/)"
+if command -v pytest >/dev/null 2>&1; then
+  pytest tests/ -vv
+else
+  python3 -m pytest tests/ -vv
+fi
+
+echo "==> ALL GATES PASSED"

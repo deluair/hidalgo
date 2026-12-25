@@ -13,12 +13,14 @@ pub struct Matrix {
 
 impl Matrix {
     pub fn from_row_major(rows: usize, cols: usize, data: Vec<f64>) -> Self {
-        assert_eq!(data.len(), rows * cols, "data length must equal rows*cols");
+        let expected = rows.checked_mul(cols).expect("matrix dimensions overflow usize");
+        assert_eq!(data.len(), expected, "data length must equal rows*cols");
         Matrix { rows, cols, data }
     }
 
     pub fn zeros(rows: usize, cols: usize) -> Self {
-        Matrix { rows, cols, data: vec![0.0; rows * cols] }
+        let len = rows.checked_mul(cols).expect("matrix dimensions overflow usize");
+        Matrix { rows, cols, data: vec![0.0; len] }
     }
 
     #[inline]
@@ -39,6 +41,9 @@ impl Matrix {
     /// y = M * x  (len(x) == cols, len(y) == rows). Parallel over output rows.
     pub fn matvec(&self, x: &[f64]) -> Vec<f64> {
         assert_eq!(x.len(), self.cols, "matvec: len(x) must equal cols");
+        if self.cols == 0 || self.rows == 0 {
+            return vec![0.0; self.rows];
+        }
         self.data
             .par_chunks(self.cols)
             .map(|row| row.iter().zip(x).map(|(a, b)| a * b).sum())
@@ -95,5 +100,20 @@ mod tests {
         let m = Matrix::from_row_major(2, 2, vec![1., 2., 3., 4.]);
         assert_eq!(m.row(1), &[3.0, 4.0]);
         assert_eq!(m.get(1, 0), 3.0);
+    }
+
+    #[test]
+    fn empty_dimension_matvec_does_not_panic() {
+        let m_zero_cols = Matrix::zeros(3, 0);
+        assert_eq!(m_zero_cols.matvec(&[]), vec![0.0, 0.0, 0.0]);
+        assert!(m_zero_cols.matvec_transpose(&[1.0, 2.0, 3.0]).is_empty());
+
+        let m_zero_rows = Matrix::zeros(0, 3);
+        assert!(m_zero_rows.matvec(&[1.0, 2.0, 3.0]).is_empty());
+        assert_eq!(m_zero_rows.matvec_transpose(&[]), vec![0.0, 0.0, 0.0]);
+
+        let m_empty = Matrix::zeros(0, 0);
+        assert!(m_empty.matvec(&[]).is_empty());
+        assert!(m_empty.matvec_transpose(&[]).is_empty());
     }
 }

@@ -31,10 +31,10 @@ Two layers of verification:
    pairs to rounding.
 """
 
-import numpy as np
 import duckdb
-from scipy.stats import spearmanr
 import hidalgo
+import numpy as np
+from scipy.stats import spearmanr
 
 
 def _core_products(data_dir):
@@ -48,7 +48,7 @@ def _core_products(data_dir):
         f"SELECT DISTINCT {col} AS c FROM read_parquet('{data_dir}/products.parquet')"
     ).df()["c"].astype(str)
     con.close()
-    return set(c for c in codes if len(c) == 6)
+    return {c for c in codes if len(c) == 6}
 
 
 def _latest_common_year(data_dir):
@@ -102,7 +102,7 @@ def test_algorithm_matches_numpy_eig(data_dir):
     """
     year = _latest_common_year(data_dir)
     core = _core_products(data_dir)
-    mat, countries, products, _, _ = _build(data_dir, year, core)
+    mat, _, products, _, _ = _build(data_dir, year, core)
     out = hidalgo.bundle_from_rca(mat, threshold=1.0)
 
     B = (mat >= 1.0).astype(float)
@@ -115,7 +115,7 @@ def test_algorithm_matches_numpy_eig(data_dir):
     mt_c = (Bk / kck[:, None]) @ (Bk / kpp[None, :]).T
     w, v = np.linalg.eig(mt_c)
     np_eci = v[:, np.argsort(w.real)[::-1][1]].real
-    if spearmanr(np_eci, kck)[0] < 0:
+    if np.corrcoef(np_eci, kck)[0, 1] < 0:
         np_eci = -np_eci
     eci = dict(zip([countries[i] for i in out["kept_countries"]], out["eci"]))
     hid_eci = np.array([eci[countries[i]] for i in np.where(keepc)[0]])
@@ -128,7 +128,7 @@ def test_algorithm_matches_numpy_eig(data_dir):
     mt_p = (Bk / kpp[None, :]).T @ (Bk / kck[:, None])
     w2, v2 = np.linalg.eig(mt_p)
     np_pci = v2[:, np.argsort(w2.real)[::-1][1]].real
-    if spearmanr(np_pci, kpp)[0] > 0:
+    if np.corrcoef(np_pci, kpp)[0, 1] > 0:
         np_pci = -np_pci
     pci = dict(zip([products[j] for j in out["kept_products"]], out["pci"]))
     hid_pci = np.array([pci[products[j]] for j in np.where(keepp)[0]])
@@ -180,7 +180,7 @@ def test_deployed_parity_core_universe(data_dir):
 def test_proximity_parity(data_dir):
     year = _latest_common_year(data_dir)
     core = _core_products(data_dir)
-    mat, countries, products, _, _ = _build(data_dir, year, core)
+    mat, _, products, _, _ = _build(data_dir, year, core)
     pj = {p: j for j, p in enumerate(products)}
     out = hidalgo.bundle_from_rca(mat, threshold=1.0)
     phi = out["proximity"]
