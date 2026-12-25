@@ -35,8 +35,15 @@ cargo test --workspace
 echo "==> [3/4] Rust lints (cargo clippy --workspace --all-targets -- -D warnings)"
 cargo clippy --workspace --all-targets -- -D warnings
 
-echo "==> [4/4] Python test suite (pytest tests/)"
-if command -v pytest >/dev/null 2>&1; then
+echo "==> [4/4] Python lint & test suite (pytest tests/)"
+if command -v ruff >/dev/null 2>&1; then
+  ruff check python/ tests/
+fi
+if [ -n "${VIRTUAL_ENV:-}" ] && [ -x "$VIRTUAL_ENV/bin/pytest" ]; then
+  "$VIRTUAL_ENV/bin/pytest" tests/ -vv
+elif [ -x "$ROOT/.venv/bin/pytest" ]; then
+  "$ROOT/.venv/bin/pytest" tests/ -vv
+elif command -v pytest >/dev/null 2>&1; then
   pytest tests/ -vv
 else
   python3 -m pytest tests/ -vv

@@ -3,7 +3,6 @@ from typing import TypedDict
 import numpy as np
 import numpy.typing as npt
 
-
 class BundleResult(TypedDict):
     eci: npt.NDArray[np.float64]
     pci: npt.NDArray[np.float64]

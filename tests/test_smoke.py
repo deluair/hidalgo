@@ -2,6 +2,25 @@ import hidalgo
 import numpy as np
 
 
+def _rankdata(x: np.ndarray) -> np.ndarray:
+    """Average-tie rank transform (pure NumPy, no SciPy dependency)."""
+    order = np.argsort(x, kind="mergesort")
+    sorted_x = x[order]
+    ranks = np.empty(len(x), dtype=np.float64)
+    i = 0
+    while i < len(sorted_x):
+        j = i + 1
+        while j < len(sorted_x) and sorted_x[j] == sorted_x[i]:
+            j += 1
+        ranks[order[i:j]] = 0.5 * (i + j - 1)
+        i = j
+    return ranks
+
+
+def _spearmanr(a: np.ndarray, b: np.ndarray) -> float:
+    return float(np.corrcoef(_rankdata(a), _rankdata(b))[0, 1])
+
+
 def test_nested_matrix_bundle():
     c = p = 6
     m = np.zeros((c, p), dtype=np.float64)
@@ -12,8 +31,7 @@ def test_nested_matrix_bundle():
     assert out["eci_converged"] and out["pci_converged"]
     eci = out["eci"]
     div = out["diversity"]
-    from scipy.stats import spearmanr
-    rho, _ = spearmanr(eci, div)
+    rho = _spearmanr(eci, div)
     assert rho > 0.99
     assert out["proximity"].shape == (p, p)
     assert out["density"].shape == (c, p)

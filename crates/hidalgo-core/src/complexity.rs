@@ -356,6 +356,35 @@ mod tests {
     }
 
     #[test]
+    fn uniform_diversity_tie_breaker_keeps_eci_consistent_with_pci() {
+        // Transpose of the uniform-ubiquity matrix: all 6 countries have
+        // identical diversity 2 (corr(eci, kc) == 0), while products 0,1 have
+        // ubiquity 4 and products 2,3 have ubiquity 2.
+        // PCI is oriented negatively with ubiquity (products 2,3 > 0; 0,1 < 0),
+        // and the ECI tie-breaker must orient country 5 (exporting rare products
+        // 2,3) above countries 0,1,2 (exporting ubiquitous products 0,1).
+        let m = Matrix::from_row_major(
+            6,
+            4,
+            vec![
+                1., 1., 0., 0.,
+                1., 1., 0., 0.,
+                1., 1., 0., 0.,
+                1., 0., 1., 0.,
+                0., 1., 0., 1.,
+                0., 0., 1., 1.,
+            ],
+        );
+        let res = eci_pci(&m, 20_000, 1e-13).expect("defined");
+        assert!(res.eci_converged && res.pci_converged);
+        assert_abs_diff_eq!(res.eci_eigenvalue, 0.625, epsilon = 1e-13);
+        assert!(res.pci[2] > 0.0 && res.pci[3] > 0.0);
+        assert!(res.pci[0] < 0.0 && res.pci[1] < 0.0);
+        assert!(res.eci[5] > 0.0);
+        assert!(res.eci[0] < 0.0 && res.eci[1] < 0.0 && res.eci[2] < 0.0);
+    }
+
+    #[test]
     fn permutation_invariance_of_eci_and_pci() {
         let m = Matrix::from_row_major(
             5,

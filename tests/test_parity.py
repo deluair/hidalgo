@@ -31,34 +31,63 @@ Two layers of verification:
    pairs to rounding.
 """
 
-import duckdb
 import hidalgo
 import numpy as np
-from scipy.stats import spearmanr
+import pytest
+
+
+def _import_duckdb():
+    return pytest.importorskip("duckdb")
+
+
+def _import_spearmanr():
+    return pytest.importorskip("scipy.stats").spearmanr
 
 
 def _core_products(data_dir):
     """The HS92 core catalog = HS6 codes in products.parquet (the eigenvector
     universe). product code column is named `code` in that table."""
+    duckdb = _import_duckdb()
     con = duckdb.connect()
-    cols = [c[0] for c in con.execute(
-        f"DESCRIBE SELECT * FROM read_parquet('{data_dir}/products.parquet')").fetchall()]
+    cols = [
+        c[0]
+        for c in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{data_dir}/products.parquet')"
+        ).fetchall()
+    ]
     col = "code" if "code" in cols else "product_code"
-    codes = con.execute(
-        f"SELECT DISTINCT {col} AS c FROM read_parquet('{data_dir}/products.parquet')"
-    ).df()["c"].astype(str)
+    codes = (
+        con.execute(
+            f"SELECT DISTINCT {col} AS c FROM read_parquet('{data_dir}/products.parquet')"
+        )
+        .df()["c"]
+        .astype(str)
+    )
     con.close()
     return {c for c in codes if len(c) == 6}
 
 
 def _latest_common_year(data_dir):
+    duckdb = _import_duckdb()
     con = duckdb.connect()
-    rca_years = {r[0] for r in con.execute(
-        f"SELECT DISTINCT year FROM read_parquet('{data_dir}/rca_matrix/**/*.parquet')").fetchall()}
-    eci_years = {r[0] for r in con.execute(
-        f"SELECT DISTINCT year FROM read_parquet('{data_dir}/eci_rankings.parquet')").fetchall()}
-    pci_years = {r[0] for r in con.execute(
-        f"SELECT DISTINCT year FROM read_parquet('{data_dir}/pci_rankings.parquet')").fetchall()}
+    rca_years = {
+        r[0]
+        for r in con.execute(
+            f"SELECT DISTINCT year FROM read_parquet('{data_dir}/rca_matrix/**/*.parquet')"
+        ).fetchall()
+    }
+    eci_years = {
+        r[0]
+        for r in con.execute(
+            f"SELECT DISTINCT year FROM read_parquet('{data_dir}/eci_rankings.parquet')"
+        ).fetchall()
+    }
+    pci_years = {
+        r[0]
+        for r in con.execute(
+            f"SELECT DISTINCT year FROM read_parquet('{data_dir}/pci_rankings.parquet')"
+        ).fetchall()
+    }
     con.close()
     common = rca_years & eci_years & pci_years
     assert common, "no overlapping year across rca_matrix/eci_rankings/pci_rankings"
@@ -66,17 +95,23 @@ def _latest_common_year(data_dir):
 
 
 def _build(data_dir, year, core):
+    duckdb = _import_duckdb()
     con = duckdb.connect()
     rca = con.execute(
         f"""SELECT country_code, product_code, rca
             FROM read_parquet('{data_dir}/rca_matrix/**/*.parquet')
-            WHERE year = {year} AND rca IS NOT NULL""").df()
+            WHERE year = {year} AND rca IS NOT NULL"""
+    ).df()
     eci_ref = con.execute(
-        f"""SELECT country_code, eci FROM read_parquet('{data_dir}/eci_rankings.parquet')
-            WHERE year = {year}""").df()
+        f"""SELECT country_code, eci
+            FROM read_parquet('{data_dir}/eci_rankings.parquet')
+            WHERE year = {year}"""
+    ).df()
     pci_ref = con.execute(
-        f"""SELECT product_code, pci FROM read_parquet('{data_dir}/pci_rankings.parquet')
-            WHERE year = {year}""").df()
+        f"""SELECT product_code, pci
+            FROM read_parquet('{data_dir}/pci_rankings.parquet')
+            WHERE year = {year}"""
+    ).df()
     con.close()
     rca = rca[rca["product_code"].isin(core)]
     countries = sorted(rca["country_code"].unique())
@@ -100,9 +135,10 @@ def test_algorithm_matches_numpy_eig(data_dir):
     Both sides are measured and printed before anything is asserted, so a
     regression on one never suppresses the evidence for the other.
     """
+    spearmanr = _import_spearmanr()
     year = _latest_common_year(data_dir)
     core = _core_products(data_dir)
-    mat, _, products, _, _ = _build(data_dir, year, core)
+    mat, countries, products, _, _ = _build(data_dir, year, core)
     out = hidalgo.bundle_from_rca(mat, threshold=1.0)
 
     B = (mat >= 1.0).astype(float)
@@ -156,6 +192,7 @@ def test_algorithm_matches_numpy_eig(data_dir):
 def test_deployed_parity_core_universe(data_dir):
     """hidalgo reproduces the published eigenvector-method rankings on the HS92
     core catalog. See module docstring for why extended products are excluded."""
+    spearmanr = _import_spearmanr()
     year = _latest_common_year(data_dir)
     core = _core_products(data_dir)
     mat, countries, products, eci_ref, pci_ref = _build(data_dir, year, core)
@@ -178,6 +215,7 @@ def test_deployed_parity_core_universe(data_dir):
 
 
 def test_proximity_parity(data_dir):
+    duckdb = _import_duckdb()
     year = _latest_common_year(data_dir)
     core = _core_products(data_dir)
     mat, _, products, _, _ = _build(data_dir, year, core)
@@ -188,7 +226,8 @@ def test_proximity_parity(data_dir):
     ref = con.execute(
         f"""SELECT product_a, product_b, proximity
             FROM read_parquet('{data_dir}/product_proximity/**/*.parquet')
-            WHERE year = {year}""").df()
+            WHERE year = {year}"""
+    ).df()
     con.close()
     diffs = [abs(phi[pj[pa], pj[pb]] - pv)
              for pa, pb, pv in ref.itertuples(index=False)

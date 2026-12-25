@@ -18,8 +18,8 @@ The name is for César Hidalgo, co-author of the method it implements (Hidalgo a
 
 This repository is one piece of a larger personal research platform:
 
-- **TradeWeave** (tradeweave.org) is a trade-analytics platform built on BACI bilateral trade data. Its data-preparation scripts compute RCA, ECI, PCI, and proximity for every year and store the results as parquet files that the website then serves. Its `rca_matrix` parquet tree spans 1996 to 2024, 29 years, and the 2024 slice is 226 countries by 6,266 products (2026-09-07, counted with DuckDB over `data/parquet/rca_matrix/`). Those scripts were the original home of the slow `np.linalg.eig` step; `hidalgo` was built to replace it while reproducing the published rankings.
-- **BDPolicyLab** (bdpolicylab.com) is named in the design spec as a later consumer if it computes complexity metrics locally.
+- **TradeWeave** ([tradeweave.org](https://tradeweave.org)) is a trade-analytics platform built on BACI bilateral trade data. Its data-preparation scripts compute RCA, ECI, PCI, and proximity for every year and store the results as parquet files that the website then serves. Its `rca_matrix` parquet tree spans 1996 to 2024, 29 years, and the 2024 slice is 226 countries by 6,266 products (2026-09-07, counted with DuckDB over `data/parquet/rca_matrix/`). Those scripts were the original home of the slow `np.linalg.eig` step; `hidalgo` was built to replace it while reproducing the published rankings.
+- **BDPolicyLab** ([bdpolicylab.com](https://bdpolicylab.com)) is named in the design spec as a later consumer if it computes complexity metrics locally.
 
 An important architectural point from the design spec: all of this runs *locally*, on the researcher's own machine, during data preparation. The public web server only ever serves precomputed files. So `hidalgo` never runs on the server and the server needs no Rust installed. It is a workshop tool, not a deployed service.
 
@@ -120,9 +120,9 @@ Speed without verified correctness would be worthless for research. The test sui
 
 1. **Algorithm proof, provenance-independent.** On the same input matrix, hidalgo must agree with NumPy's full `np.linalg.eig` / `np.linalg.eigh`. On TradeWeave's 2024 parquet (`tests/test_parity.py`) the assertion threshold is Spearman rank correlation > 0.9999999 for both ECI and PCI. Independently of external data, `tests/test_invariants.py` checks dense `np.linalg.eigh` parity (z-scores to `1e-9`, `lambda2` to `1e-12`), Balassa weighted-average conservation identities, scale and permutation invariance, zero-row/zero-column embedding, memory layouts (Fortran/strided), proximity/density bounds, and `ValueError` validation guards.
 2. **Deployed parity.** hidalgo must reproduce TradeWeave's published `eci_rankings` / `pci_rankings` ordering on the HS92 core catalog (Spearman > 0.99999), and its proximity must match the published `product_proximity` values to better than 1e-3. This is the layer that shows it can drop into the live pipeline without changing published results. (Core universe only, for the hybrid-PCI reason explained above.)
-3. **Rust-side unit tests.** 29 tests in `hidalgo-core` covering empty-dimension `Matrix`, Balassa RCA scale invariance and accounting identities, `NaN`/`Inf`/negative sanitization, paired/block-symmetric and disconnected bipartite graphs, rank-1 null-space non-convergence, ECI-PCI SVD duality, uniform-ubiquity sign tie-breaking, proximity symmetry/bounds, density monotonicity, and cyclic-Jacobi oracle parity.
+3. **Rust-side unit tests.** 30 tests in `hidalgo-core` covering empty-dimension `Matrix`, Balassa RCA scale invariance and accounting identities, `NaN`/`Inf`/negative sanitization, paired/block-symmetric and disconnected bipartite graphs, rank-1 null-space non-convergence, ECI-PCI SVD duality, uniform-ubiquity and uniform-diversity sign tie-breaking, proximity symmetry/bounds, density monotonicity, and cyclic-Jacobi oracle parity.
 
-**TradeWeave parquet parity (2026-09-07, year 2024, 5 passed, 0 failed):**
+**TradeWeave parquet parity (2026-09-07, year 2024, 5 checks passed, 0 failed):**
 
 | Check | Measured | Threshold | Result |
 |---|---|---|---|
@@ -134,7 +134,7 @@ Speed without verified correctness would be worthless for research. The test sui
 
 **Historical bug note.** Prior to PR #2 (`fix/eci-numpy-parity`, merged into `main`), `test_algorithm_matches_numpy_eig` failed at ECI Spearman 0.9999989604 because the solver shifted to `(S + I)` and stopped on iterate step size rather than eigenvalue residual. Both were fixed in PR #2. A subsequent adversarial review (2026-12-24) caught and fixed four additional numerical/API edge cases: (a) `[1, -1, 1, -1, ...]` initialization collapsing to wrong eigenspaces on paired/block-symmetric graphs (fixed with SplitMix64 init + Kahan-Parlett two-pass deflation), (b) unreachable `lambda2 == 0` guard causing rank-1 matrices to claim `converged=True` on arbitrary seed values, (c) single `NaN`/negative export poisoning and `+Inf` RCA binarizing to 1, and (d) empty-column `matvec` panic plus missing binary validation on `bundle_from_m`.
 
-The parity tests in `tests/test_parity.py` require the TradeWeave parquet data locally and skip cleanly when it is absent. The full local verification gate (`bash scripts/verify.sh`) runs hygiene checks, `cargo test --workspace` (29 passed), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), and `pytest tests/` (8 data-independent tests passed; 3 TradeWeave parquet tests run when data is present).
+The parity tests in `tests/test_parity.py` require the TradeWeave parquet data (and optional `duckdb`, `pandas`, `scipy`) locally and skip cleanly when absent. The full local verification gate (`bash scripts/verify.sh`) runs hygiene checks, `cargo test --workspace` (30 passed), `cargo clippy --workspace --all-targets -- -D warnings` (0 warnings), `ruff check` (when installed), and `pytest tests/` (8 data-independent tests passed; 3 TradeWeave parquet tests run when data is present).
 
 ## Installing and using it
 
@@ -161,8 +161,18 @@ maturin develop --release
 Then, from Python:
 
 ```python
-import numpy as np, hidalgo
+import numpy as np
+import hidalgo
 
+# Rows = countries, columns = products (unit-agnostic gross exports)
+exports = np.array([
+    [100.0, 80.0, 60.0, 10.0,   0.0],
+    [ 90.0, 70.0,  5.0,  0.0,   0.0],
+    [ 50.0,  5.0,  5.0, 90.0,  80.0],
+    [  0.0,  0.0, 10.0, 80.0, 100.0],
+    [ 10.0, 60.0, 70.0,  0.0,   5.0],
+])
+rca_matrix = hidalgo.rca(exports)
 out = hidalgo.bundle_from_rca(rca_matrix, threshold=1.0)
 out["eci"], out["pci"], out["proximity"], out["density"]
 out["kept_countries"], out["kept_products"]  # indices mapping back to your rows/cols
@@ -173,9 +183,12 @@ out["kept_countries"], out["kept_products"]  # indices mapping back to your rows
 To run the full local verification gate (hygiene, `cargo test`, `cargo clippy -D warnings`, and `pytest`) or benchmark:
 
 ```bash
-uv pip install scipy pandas duckdb pytest
+uv pip install pytest                  # runs all 8 data-independent tests
 bash scripts/verify.sh
-python tests/bench_compare.py   # needs the TradeWeave parquet, see Performance
+
+# Optional: TradeWeave parquet parity tests and benchmark (requires local parquet tree)
+uv pip install scipy pandas duckdb
+python tests/bench_compare.py          # see Performance
 ```
 
 ## Repository map
@@ -215,10 +228,10 @@ hidalgo/
 
 ## Status and roadmap
 
-Status, verified on `main` (2026-12-24):
+Status, verified on `main` (2026-12-25):
 
 - Version 0.1.0 in all three manifests (`crates/hidalgo-core/Cargo.toml`, `crates/hidalgo-py/Cargo.toml`, `pyproject.toml`), licensed under MIT (`LICENSE`).
-- All eight Rust source files exist, `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly, `cargo test --workspace` passes (29 tests), and `pytest tests/` passes all 8 data-independent tests (3 parquet-gated parity tests skip when TradeWeave parquet is absent).
+- All eight Rust source files exist, `cargo clippy --workspace --all-targets -- -D warnings` passes cleanly, `cargo test --workspace` passes (30 tests), `ruff check python/ tests/` passes (0 errors), and `pytest tests/` passes all 8 data-independent tests (3 parquet-gated parity tests skip cleanly when TradeWeave parquet is absent).
 - The unshifted residual-stopping solver (`fix/eci-numpy-parity`, PR #2) and PyO3/numpy 0.29 upgrade (PR #3) are merged on `main`, along with the 2026-12-24 numerical hardening (SplitMix64 init, Kahan-Parlett deflation, rank-1 null-space detection, SVD PCI warm-start, and strict input validation).
 - Distribution is local-only by design: v1 explicitly does not publish to PyPI or crates.io. Consumers install with `maturin develop` or a locally built wheel.
 - The core crate has one runtime dependency (`rayon` 1.10) and one dev-dependency (`approx` 0.5). Python requires 3.9 or newer and NumPy 1.24 or newer (`pyproject.toml`).
